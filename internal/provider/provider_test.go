@@ -27,6 +27,7 @@ type mockAPI struct {
 	scopes  map[string]client.AdminClientScope
 	roles   map[string]client.AdminRole
 	hooks   map[string]client.AdminWebhook
+	users   map[string]client.AdminUser
 }
 
 func startMockKlock(t *testing.T) *httptest.Server {
@@ -37,6 +38,7 @@ func startMockKlock(t *testing.T) *httptest.Server {
 		scopes:  make(map[string]client.AdminClientScope),
 		roles:   make(map[string]client.AdminRole),
 		hooks:   make(map[string]client.AdminWebhook),
+		users:   make(map[string]client.AdminUser),
 	}
 	nextID := func(prefix string) string {
 		st.seq++
@@ -242,6 +244,48 @@ func startMockKlock(t *testing.T) *httptest.Server {
 		case strings.HasPrefix(p, "/api/v1/admin/webhooks/") && r.Method == http.MethodDelete:
 			delete(st.hooks, strings.TrimPrefix(p, "/api/v1/admin/webhooks/"))
 			w.WriteHeader(http.StatusNoContent)
+
+		case p == "/api/v1/admin/users" && r.Method == http.MethodPost:
+			var in client.CreateUserInput
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			id := nextID("usr")
+			meta := map[string]any{}
+			if in.Name != nil && *in.Name != "" {
+				meta["name"] = *in.Name
+			}
+			u := client.AdminUser{
+				ID: id, Email: in.Email, EmailVerified: true, Status: "active",
+				CreatedAt: time.Now(), PublicMetadata: meta, RoleIDs: []string{},
+			}
+			if in.GenerateSetupLink != nil && *in.GenerateSetupLink {
+				u.SetupURL = "https://auth.test/auth/email/confirm#code=setup-" + id + "&purpose=password_reset"
+			}
+			st.users[id] = u
+			writeJSON(w, http.StatusCreated, u)
+		case strings.HasPrefix(p, "/api/v1/admin/users/") && r.Method == http.MethodGet:
+			id := strings.TrimPrefix(p, "/api/v1/admin/users/")
+			u, ok := st.users[id]
+			if !ok {
+				writeJSON(w, http.StatusNotFound, client.APIError{Code: "not_found", Message: "missing"})
+				return
+			}
+			writeJSON(w, http.StatusOK, u)
+		case strings.HasPrefix(p, "/api/v1/admin/users/") && r.Method == http.MethodPatch:
+			id := strings.TrimPrefix(p, "/api/v1/admin/users/")
+			cur := st.users[id]
+			var in client.UpdateUserInput
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			if in.PublicMetadata != nil {
+				cur.PublicMetadata = *in.PublicMetadata
+			}
+			if in.RoleIDs != nil {
+				cur.RoleIDs = *in.RoleIDs
+			}
+			st.users[id] = cur
+			w.WriteHeader(http.StatusNoContent)
+		case strings.HasPrefix(p, "/api/v1/admin/users/") && r.Method == http.MethodDelete:
+			delete(st.users, strings.TrimPrefix(p, "/api/v1/admin/users/"))
+			w.WriteHeader(http.StatusNoContent)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -438,4 +482,45 @@ func TestProviderProtocolLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkDiags(t, delResp.Diagnostics)
+
+	// 3. Resource: klock_user (create with generate_setup_link -> read -> update -> delete)
+	usrType := schemaResp.ResourceSchemas["klock_user"].Block.ValueType().(tftypes.Object)
+	usrCfg := make(map[string]tftypes.Value, len(usrType.AttributeTypes))
+	for k, at := range usrType.AttributeTypes {
+		usrCfg[k] = tftypes.NewValue(at, nil)
+	}
+	usrCfg["email"] = tftypes.NewValue(tftypes.String, "wayne@klock.id")
+	usrCfg["name"] = tftypes.NewValue(tftypes.String, "Wayne Huang")
+	usrCfg["generate_setup_link"] = tftypes.NewValue(tftypes.Bool, true)
+	usrNull := dynamicVal(t, usrType, nil)
+	usrPlan, err := ps.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+		TypeName: "klock_user", PriorState: usrNull,
+		ProposedNewState: dynamicVal(t, usrType, usrCfg), Config: dynamicVal(t, usrType, usrCfg),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkDiags(t, usrPlan.Diagnostics)
+	usrApply, err := ps.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+		TypeName: "klock_user", PriorState: usrNull,
+		PlannedState: usrPlan.PlannedState, Config: dynamicVal(t, usrType, usrCfg),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkDiags(t, usrApply.Diagnostics)
+	usrSt := decodeObj(t, usrApply.NewState, usrType)
+	var setupURL string
+	_ = usrSt["setup_url"].As(&setupURL)
+	if !strings.Contains(setupURL, "purpose=password_reset") {
+		t.Fatalf("expected setup_url, got %q", setupURL)
+	}
+	usrDel, err := ps.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+		TypeName: "klock_user", PriorState: usrApply.NewState,
+		PlannedState: usrNull, Config: usrNull,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkDiags(t, usrDel.Diagnostics)
 }

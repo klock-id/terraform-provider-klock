@@ -314,3 +314,38 @@ func (c *Client) DeleteWebhook(ctx context.Context, id string) error {
 	}
 	return err
 }
+
+// CreateUser creates a tenant user (without storing a password in state).
+func (c *Client) CreateUser(ctx context.Context, in CreateUserInput) (*AdminUser, error) {
+	var out AdminUser
+	if err := c.do(ctx, http.MethodPost, "/api/v1/admin/users", in, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// GetUser reads a tenant user by UUID.
+func (c *Client) GetUser(ctx context.Context, id string) (*AdminUser, error) {
+	var out AdminUser
+	if err := c.do(ctx, http.MethodGet, "/api/v1/admin/users/"+id, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// UpdateUser patches a tenant user's public metadata and role assignments.
+func (c *Client) UpdateUser(ctx context.Context, id string, in UpdateUserInput) (*AdminUser, error) {
+	if err := c.do(ctx, http.MethodPatch, "/api/v1/admin/users/"+id, in, nil); err != nil {
+		return nil, err
+	}
+	return c.GetUser(ctx, id)
+}
+
+// DeleteUser deletes a tenant user.
+func (c *Client) DeleteUser(ctx context.Context, id string) error {
+	err := c.do(ctx, http.MethodDelete, "/api/v1/admin/users/"+id, nil, nil)
+	if IsNotFound(err) {
+		return nil
+	}
+	return err
+}

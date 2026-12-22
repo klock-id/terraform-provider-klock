@@ -128,6 +128,7 @@ func (p *KlockProvider) Resources(_ context.Context) []func() resource.Resource 
 		NewClientScopeResource,
 		NewRoleResource,
 		NewWebhookResource,
+		NewUserResource,
 	}
 }
 

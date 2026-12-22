@@ -206,3 +206,33 @@ type WebhookInput struct {
 	EventTypes []string `json:"eventTypes"`
 	Status     string   `json:"status"`
 }
+
+// AdminUser matches klock-core AdminUser JSON schema.
+type AdminUser struct {
+	ID             string         `json:"id"`
+	Email          string         `json:"email"`
+	EmailVerified  bool           `json:"emailVerified"`
+	Status         string         `json:"status"`
+	CreatedAt      time.Time      `json:"createdAt"`
+	PublicMetadata map[string]any `json:"publicMetadata"`
+	RoleIDs        []string       `json:"roleIds"`
+	SetupURL       string         `json:"setupUrl,omitempty"`
+}
+
+// CreateUserInput matches klock-core CreateUserRequest JSON schema.
+type CreateUserInput struct {
+	Email             string    `json:"email"`
+	Name              *string   `json:"name,omitempty"`
+	FirstName         *string   `json:"firstName,omitempty"`
+	LastName          *string   `json:"lastName,omitempty"`
+	EmailVerified     *bool     `json:"emailVerified,omitempty"`
+	SendSetupEmail    *bool     `json:"sendSetupEmail,omitempty"`
+	GenerateSetupLink *bool     `json:"generateSetupLink,omitempty"`
+	RoleIDs           *[]string `json:"roleIds,omitempty"`
+}
+
+// UpdateUserInput matches klock-core UserPatch JSON schema.
+type UpdateUserInput struct {
+	PublicMetadata *map[string]any `json:"publicMetadata,omitempty"`
+	RoleIDs        *[]string       `json:"roleIds,omitempty"`
+}
