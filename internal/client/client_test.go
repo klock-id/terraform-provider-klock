@@ -22,6 +22,7 @@ type mockState struct {
 	scopes  map[string]client.AdminClientScope
 	roles   map[string]client.AdminRole
 	hooks   map[string]client.AdminWebhook
+	users   map[string]client.AdminUser
 }
 
 func newMockServer(t *testing.T, wantKey string) (*httptest.Server, *mockState) {
@@ -32,6 +33,7 @@ func newMockServer(t *testing.T, wantKey string) (*httptest.Server, *mockState) 
 		scopes:  make(map[string]client.AdminClientScope),
 		roles:   make(map[string]client.AdminRole),
 		hooks:   make(map[string]client.AdminWebhook),
+		users:   make(map[string]client.AdminUser),
 	}
 	nextID := func(prefix string) string {
 		st.seq++
@@ -228,6 +230,48 @@ func newMockServer(t *testing.T, wantKey string) (*httptest.Server, *mockState) 
 		case strings.HasPrefix(p, "/api/v1/admin/webhooks/") && r.Method == http.MethodDelete:
 			delete(st.hooks, strings.TrimPrefix(p, "/api/v1/admin/webhooks/"))
 			w.WriteHeader(http.StatusNoContent)
+
+		case p == "/api/v1/admin/users" && r.Method == http.MethodPost:
+			var in client.CreateUserInput
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			id := nextID("usr")
+			meta := map[string]any{}
+			if in.Name != nil && *in.Name != "" {
+				meta["name"] = *in.Name
+			}
+			u := client.AdminUser{
+				ID: id, Email: in.Email, EmailVerified: true, Status: "active",
+				CreatedAt: time.Now(), PublicMetadata: meta, RoleIDs: []string{},
+			}
+			if in.GenerateSetupLink != nil && *in.GenerateSetupLink {
+				u.SetupURL = "https://auth.test/auth/email/confirm#code=setup-" + id + "&purpose=password_reset"
+			}
+			st.users[id] = u
+			writeJSON(w, http.StatusCreated, u)
+		case strings.HasPrefix(p, "/api/v1/admin/users/") && r.Method == http.MethodGet:
+			id := strings.TrimPrefix(p, "/api/v1/admin/users/")
+			u, ok := st.users[id]
+			if !ok {
+				writeJSON(w, http.StatusNotFound, client.APIError{Code: "not_found", Message: "missing"})
+				return
+			}
+			writeJSON(w, http.StatusOK, u)
+		case strings.HasPrefix(p, "/api/v1/admin/users/") && r.Method == http.MethodPatch:
+			id := strings.TrimPrefix(p, "/api/v1/admin/users/")
+			cur := st.users[id]
+			var in client.UpdateUserInput
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			if in.PublicMetadata != nil {
+				cur.PublicMetadata = *in.PublicMetadata
+			}
+			if in.RoleIDs != nil {
+				cur.RoleIDs = *in.RoleIDs
+			}
+			st.users[id] = cur
+			w.WriteHeader(http.StatusNoContent)
+		case strings.HasPrefix(p, "/api/v1/admin/users/") && r.Method == http.MethodDelete:
+			delete(st.users, strings.TrimPrefix(p, "/api/v1/admin/users/"))
+			w.WriteHeader(http.StatusNoContent)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -284,6 +328,16 @@ func TestClientValidationAndCRUD(t *testing.T) {
 		t.Fatalf("CreateWebhook failed: %v", err)
 	}
 	if err := c.DeleteWebhook(ctx, wh.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	gen := true
+	name := "Wayne Huang"
+	usr, err := c.CreateUser(ctx, client.CreateUserInput{Email: "wayne@klock.id", Name: &name, GenerateSetupLink: &gen})
+	if err != nil || usr.ID == "" || usr.SetupURL == "" {
+		t.Fatalf("CreateUser failed: usr=%+v err=%v", usr, err)
+	}
+	if err := c.DeleteUser(ctx, usr.ID); err != nil {
 		t.Fatal(err)
 	}
 }
