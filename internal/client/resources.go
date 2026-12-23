@@ -349,3 +349,362 @@ func (c *Client) DeleteUser(ctx context.Context, id string) error {
 	}
 	return err
 }
+
+// ListOutboundScimTargets returns all outbound SCIM 2.0 provisioning targets.
+func (c *Client) ListOutboundScimTargets(ctx context.Context) ([]OutboundScimTarget, error) {
+	var out []OutboundScimTarget
+	if err := c.do(ctx, http.MethodGet, "/api/v1/admin/scim/outbound", nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// GetOutboundScimTarget reads an outbound SCIM target by UUID.
+func (c *Client) GetOutboundScimTarget(ctx context.Context, id string) (*OutboundScimTarget, error) {
+	var out OutboundScimTarget
+	if err := c.do(ctx, http.MethodGet, "/api/v1/admin/scim/outbound/"+id, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// CreateOutboundScimTarget creates an outbound SCIM 2.0 target.
+func (c *Client) CreateOutboundScimTarget(ctx context.Context, in OutboundScimTargetInput) (*OutboundScimTarget, error) {
+	var out OutboundScimTarget
+	if err := c.do(ctx, http.MethodPost, "/api/v1/admin/scim/outbound", in, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// UpdateOutboundScimTarget updates an outbound SCIM 2.0 target.
+func (c *Client) UpdateOutboundScimTarget(ctx context.Context, id string, in OutboundScimTargetInput) (*OutboundScimTarget, error) {
+	var out OutboundScimTarget
+	if err := c.do(ctx, http.MethodPut, "/api/v1/admin/scim/outbound/"+id, in, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// DeleteOutboundScimTarget deletes an outbound SCIM 2.0 target.
+func (c *Client) DeleteOutboundScimTarget(ctx context.Context, id string) error {
+	err := c.do(ctx, http.MethodDelete, "/api/v1/admin/scim/outbound/"+id, nil, nil)
+	if IsNotFound(err) {
+		return nil
+	}
+	return err
+}
+
+// ListScimTokens returns all inbound SCIM bearer tokens in the tenant.
+func (c *Client) ListScimTokens(ctx context.Context) ([]ScimToken, error) {
+	var out []ScimToken
+	if err := c.do(ctx, http.MethodGet, "/api/v1/admin/scim/tokens", nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// GetScimToken looks up an active (non-revoked) SCIM bearer token by UUID.
+func (c *Client) GetScimToken(ctx context.Context, id string) (*ScimToken, error) {
+	tokens, err := c.ListScimTokens(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range tokens {
+		if tokens[i].ID == id {
+			if tokens[i].RevokedAt != nil {
+				return nil, ErrNotFound
+			}
+			return &tokens[i], nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
+// CreateScimToken creates an inbound SCIM bearer token and returns the secret once.
+func (c *Client) CreateScimToken(ctx context.Context, in ScimTokenInput) (*ScimTokenSecret, error) {
+	var out ScimTokenSecret
+	if err := c.do(ctx, http.MethodPost, "/api/v1/admin/scim/tokens", in, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// RotateScimToken mints a new SCIM bearer token with a new UUID and revokes the previous one.
+func (c *Client) RotateScimToken(ctx context.Context, id string) (*ScimTokenSecret, error) {
+	var out ScimTokenSecret
+	if err := c.do(ctx, http.MethodPost, "/api/v1/admin/scim/tokens/"+id+"/rotate", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// RevokeScimToken revokes an inbound SCIM bearer token.
+func (c *Client) RevokeScimToken(ctx context.Context, id string) error {
+	err := c.do(ctx, http.MethodDelete, "/api/v1/admin/scim/tokens/"+id, nil, nil)
+	if IsNotFound(err) {
+		return nil
+	}
+	return err
+}
+
+// ListBrokers returns all configured external identity provider brokers.
+func (c *Client) ListBrokers(ctx context.Context) ([]Broker, error) {
+	var out []Broker
+	if err := c.do(ctx, http.MethodGet, "/api/v1/admin/brokers", nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// GetBroker looks up a broker by its slug.
+func (c *Client) GetBroker(ctx context.Context, slug string) (*Broker, error) {
+	brokers, err := c.ListBrokers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range brokers {
+		if brokers[i].Slug == slug {
+			return &brokers[i], nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
+// SaveBroker creates or updates an external identity provider broker and reads it back.
+func (c *Client) SaveBroker(ctx context.Context, slug string, in Broker) (*Broker, error) {
+	if err := c.do(ctx, http.MethodPut, "/api/v1/admin/brokers/"+slug, in, nil); err != nil {
+		return nil, err
+	}
+	return c.GetBroker(ctx, slug)
+}
+
+// DeleteBroker deletes an external identity provider broker.
+func (c *Client) DeleteBroker(ctx context.Context, slug string) error {
+	err := c.do(ctx, http.MethodDelete, "/api/v1/admin/brokers/"+slug, nil, nil)
+	if IsNotFound(err) {
+		return nil
+	}
+	return err
+}
+
+// VerifyEmailDomain creates or checks a DNS TXT ownership proof for an email domain.
+func (c *Client) VerifyEmailDomain(ctx context.Context, in DomainVerificationInput) (*DomainVerification, error) {
+	var out DomainVerification
+	if err := c.do(ctx, http.MethodPost, "/api/v1/admin/domain-verifications", in, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ListAPIKeys returns all Tenant Admin API keys.
+func (c *Client) ListAPIKeys(ctx context.Context) ([]AdminAPIKey, error) {
+	var out []AdminAPIKey
+	if err := c.do(ctx, http.MethodGet, "/api/v1/admin/api-keys", nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// GetAPIKey looks up an active (non-revoked) Tenant Admin API key by UUID.
+func (c *Client) GetAPIKey(ctx context.Context, id string) (*AdminAPIKey, error) {
+	keys, err := c.ListAPIKeys(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range keys {
+		if keys[i].ID == id {
+			if keys[i].RevokedAt != nil {
+				return nil, ErrNotFound
+			}
+			return &keys[i], nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
+// CreateAPIKey creates a Tenant Admin API key and returns the persisted record and secret.
+func (c *Client) CreateAPIKey(ctx context.Context, in CreateAPIKeyInput) (*AdminAPIKey, string, error) {
+	var sec SecretResponse
+	if err := c.do(ctx, http.MethodPost, "/api/v1/admin/api-keys", in, &sec); err != nil {
+		return nil, "", err
+	}
+	keys, err := c.ListAPIKeys(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	prefix := sec.Secret
+	if len(prefix) > 16 {
+		prefix = prefix[:16]
+	}
+	for i := range keys {
+		if keys[i].RevokedAt == nil && keys[i].Prefix == prefix && keys[i].Name == in.Name {
+			return &keys[i], sec.Secret, nil
+		}
+	}
+	for i := range keys {
+		if keys[i].RevokedAt == nil && keys[i].Prefix == prefix {
+			return &keys[i], sec.Secret, nil
+		}
+	}
+	return nil, "", fmt.Errorf("klock: created api key %q not found on follow-up read: %w", in.Name, ErrNotFound)
+}
+
+// RevokeAPIKey revokes a Tenant Admin API key.
+func (c *Client) RevokeAPIKey(ctx context.Context, id string) error {
+	err := c.do(ctx, http.MethodDelete, "/api/v1/admin/api-keys/"+id, nil, nil)
+	if IsNotFound(err) {
+		return nil
+	}
+	return err
+}
+
+// ListOrganizations returns organizations in the tenant.
+func (c *Client) ListOrganizations(ctx context.Context, summary bool) ([]AdminOrganization, error) {
+	path := "/api/v1/admin/organizations"
+	if summary {
+		path += "?summary=true"
+	}
+	var out []AdminOrganization
+	if err := c.do(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// GetOrganization looks up an organization by UUID.
+func (c *Client) GetOrganization(ctx context.Context, id string) (*AdminOrganization, error) {
+	orgs, err := c.ListOrganizations(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	for i := range orgs {
+		if orgs[i].ID == id {
+			return &orgs[i], nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
+// CreateOrganization creates an organization and returns the persisted record.
+func (c *Client) CreateOrganization(ctx context.Context, in CreateOrganizationInput) (*AdminOrganization, error) {
+	if err := c.do(ctx, http.MethodPost, "/api/v1/admin/organizations", in, nil); err != nil {
+		return nil, err
+	}
+	orgs, err := c.ListOrganizations(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	for i := range orgs {
+		if orgs[i].Slug == in.Slug {
+			return &orgs[i], nil
+		}
+	}
+	return nil, fmt.Errorf("klock: created organization %q not found on follow-up read: %w", in.Slug, ErrNotFound)
+}
+
+// GetOrganizationMember looks up a member in an organization by user UUID.
+func (c *Client) GetOrganizationMember(ctx context.Context, orgID, userID string) (*OrgMember, error) {
+	orgs, err := c.ListOrganizations(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	for i := range orgs {
+		if orgs[i].ID != orgID {
+			continue
+		}
+		for j := range orgs[i].Members {
+			if orgs[i].Members[j].UserID == userID {
+				m := orgs[i].Members[j]
+				return &m, nil
+			}
+		}
+		return nil, ErrNotFound
+	}
+	return nil, ErrNotFound
+}
+
+// GetOrganizationMemberByID looks up a member across all organizations by member UUID.
+func (c *Client) GetOrganizationMemberByID(ctx context.Context, memberID string) (string, *OrgMember, error) {
+	orgs, err := c.ListOrganizations(ctx, false)
+	if err != nil {
+		return "", nil, err
+	}
+	for i := range orgs {
+		for j := range orgs[i].Members {
+			if orgs[i].Members[j].ID == memberID {
+				m := orgs[i].Members[j]
+				return orgs[i].ID, &m, nil
+			}
+		}
+	}
+	return "", nil, ErrNotFound
+}
+
+// SetOrganizationMember assigns or updates a manual organization membership.
+func (c *Client) SetOrganizationMember(ctx context.Context, orgID string, in SetMemberInput) (*OrgMember, error) {
+	if err := c.do(ctx, http.MethodPut, "/api/v1/admin/organizations/"+orgID+"/members", in, nil); err != nil {
+		return nil, err
+	}
+	return c.GetOrganizationMember(ctx, orgID, in.UserID)
+}
+
+// RemoveOrganizationMember removes an organization membership by member UUID.
+func (c *Client) RemoveOrganizationMember(ctx context.Context, memberID string) error {
+	err := c.do(ctx, http.MethodDelete, "/api/v1/admin/members/"+memberID, nil, nil)
+	if IsNotFound(err) {
+		return nil
+	}
+	return err
+}
+
+// GetSecurityPolicy returns the tenant's security policy configuration.
+func (c *Client) GetSecurityPolicy(ctx context.Context) (*SecurityPolicy, error) {
+	var out SecurityPolicy
+	if err := c.do(ctx, http.MethodGet, "/api/v1/admin/security", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// UpdateSecurityPolicy updates the tenant's security policy and reads it back.
+func (c *Client) UpdateSecurityPolicy(ctx context.Context, in SecurityPolicy) (*SecurityPolicy, error) {
+	if err := c.do(ctx, http.MethodPut, "/api/v1/admin/security", in, nil); err != nil {
+		return nil, err
+	}
+	return c.GetSecurityPolicy(ctx)
+}
+
+// GetNotificationSettings returns the tenant's email/SMS notification settings.
+func (c *Client) GetNotificationSettings(ctx context.Context) (*NotificationSettings, error) {
+	var out NotificationSettings
+	if err := c.do(ctx, http.MethodGet, "/api/v1/admin/notifications", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// UpdateNotificationSettings updates the tenant's notification settings and reads them back.
+func (c *Client) UpdateNotificationSettings(ctx context.Context, in NotificationSettingsInput) (*NotificationSettings, error) {
+	if err := c.do(ctx, http.MethodPut, "/api/v1/admin/notifications", in, nil); err != nil {
+		return nil, err
+	}
+	return c.GetNotificationSettings(ctx)
+}
+
+// GetTenantFeatures returns the tenant's feature flags.
+func (c *Client) GetTenantFeatures(ctx context.Context) (*TenantFeatures, error) {
+	var out TenantFeatures
+	if err := c.do(ctx, http.MethodGet, "/api/v1/admin/features", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// UpdateTenantFeatures updates the tenant's feature flags and reads them back.
+func (c *Client) UpdateTenantFeatures(ctx context.Context, in TenantFeatures) (*TenantFeatures, error) {
+	if err := c.do(ctx, http.MethodPut, "/api/v1/admin/features", in, nil); err != nil {
+		return nil, err
+	}
+	return c.GetTenantFeatures(ctx)
+}

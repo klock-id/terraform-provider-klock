@@ -40,7 +40,7 @@ func (p *KlockProvider) Metadata(_ context.Context, _ provider.MetadataRequest, 
 
 func (p *KlockProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *provider.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "Manage Klock.id OIDC clients, SAML 2.0 apps, client scopes, RBAC roles, and webhooks.",
+		Description: "Manage Klock.id OIDC clients, SAML 2.0 apps, client scopes, RBAC roles, webhooks, users, SCIM, brokers, domain verifications, API keys, organizations, and tenant policies.",
 		Attributes: map[string]schema.Attribute{
 			"endpoint": schema.StringAttribute{
 				Optional:    true,
@@ -129,6 +129,16 @@ func (p *KlockProvider) Resources(_ context.Context) []func() resource.Resource 
 		NewRoleResource,
 		NewWebhookResource,
 		NewUserResource,
+		NewSCIMOutboundTargetResource,
+		NewSCIMTokenResource,
+		NewBrokerResource,
+		NewDomainVerificationResource,
+		NewAPIKeyResource,
+		NewOrganizationResource,
+		NewOrganizationMemberResource,
+		NewSecurityPolicyResource,
+		NewNotificationSettingsResource,
+		NewTenantFeaturesResource,
 	}
 }
 

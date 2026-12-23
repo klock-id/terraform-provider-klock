@@ -91,3 +91,29 @@ func intPtr(v types.Int64) *int {
 	i := int(v.ValueInt64())
 	return &i
 }
+
+func stringSlicePtrFromSet(ctx context.Context, set types.Set, diags *diag.Diagnostics) *[]string {
+	if set.IsNull() || set.IsUnknown() {
+		return nil
+	}
+	out := make([]string, 0)
+	diags.Append(set.ElementsAs(ctx, &out, false)...)
+	return &out
+}
+
+func boolMapFromMap(ctx context.Context, m types.Map, diags *diag.Diagnostics) map[string]bool {
+	if m.IsNull() || m.IsUnknown() {
+		return map[string]bool{}
+	}
+	out := make(map[string]bool)
+	diags.Append(m.ElementsAs(ctx, &out, false)...)
+	return out
+}
+
+func mapFromBoolMap(vals map[string]bool) types.Map {
+	elems := make(map[string]attr.Value, len(vals))
+	for k, v := range vals {
+		elems[k] = types.BoolValue(v)
+	}
+	return types.MapValueMust(types.BoolType, elems)
+}
