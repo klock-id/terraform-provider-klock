@@ -236,3 +236,229 @@ type UpdateUserInput struct {
 	PublicMetadata *map[string]any `json:"publicMetadata,omitempty"`
 	RoleIDs        *[]string       `json:"roleIds,omitempty"`
 }
+
+// OutboundScimTarget matches klock-core OutboundScimTarget JSON schema.
+type OutboundScimTarget struct {
+	ID                string    `json:"id"`
+	Name              string    `json:"name"`
+	BaseURL           string    `json:"baseUrl"`
+	AuthType          string    `json:"authType"`
+	OAuthTokenURL     string    `json:"oauthTokenUrl,omitempty"`
+	OAuthClientID     string    `json:"oauthClientId,omitempty"`
+	OAuthScopes       string    `json:"oauthScopes,omitempty"`
+	Enabled           bool      `json:"enabled"`
+	SyncUsers         bool      `json:"syncUsers"`
+	SyncGroups        bool      `json:"syncGroups"`
+	DeprovisionAction string    `json:"deprovisionAction"`
+	ScopeMode         string    `json:"scopeMode"`
+	AllowedRoleIDs    []string  `json:"allowedRoleIds"`
+	OAuthClientIDRef  *string   `json:"oauthClientIdRef,omitempty"`
+	SAMLAppIDRef      *string   `json:"samlAppIdRef,omitempty"`
+	LinkedAppName     *string   `json:"linkedAppName,omitempty"`
+	LinkedAppProtocol *string   `json:"linkedAppProtocol,omitempty"`
+	LastSyncAt        *string   `json:"lastSyncAt,omitempty"`
+	LastSyncStatus    string    `json:"lastSyncStatus"`
+	LastSyncError     string    `json:"lastSyncError"`
+	LinkedUsers       int       `json:"linkedUsers"`
+	LinkedGroups      int       `json:"linkedGroups"`
+	PendingJobs       int       `json:"pendingJobs"`
+	FailedJobs        int       `json:"failedJobs"`
+	CreatedAt         time.Time `json:"createdAt"`
+	UpdatedAt         time.Time `json:"updatedAt"`
+}
+
+// OutboundScimTargetInput matches klock-core OutboundScimTargetInput JSON schema.
+type OutboundScimTargetInput struct {
+	Name              string    `json:"name"`
+	BaseURL           string    `json:"baseUrl"`
+	AuthType          *string   `json:"authType,omitempty"`
+	Secret            *string   `json:"secret,omitempty"`
+	OAuthTokenURL     *string   `json:"oauthTokenUrl,omitempty"`
+	OAuthClientID     *string   `json:"oauthClientId,omitempty"`
+	OAuthScopes       *string   `json:"oauthScopes,omitempty"`
+	Enabled           *bool     `json:"enabled,omitempty"`
+	SyncUsers         *bool     `json:"syncUsers,omitempty"`
+	SyncGroups        *bool     `json:"syncGroups,omitempty"`
+	DeprovisionAction *string   `json:"deprovisionAction,omitempty"`
+	ScopeMode         *string   `json:"scopeMode,omitempty"`
+	AllowedRoleIDs    *[]string `json:"allowedRoleIds,omitempty"`
+	OAuthClientIDRef  *string   `json:"oauthClientIdRef,omitempty"`
+	SAMLAppIDRef      *string   `json:"samlAppIdRef,omitempty"`
+}
+
+// ScimToken matches klock-core ScimToken JSON schema.
+type ScimToken struct {
+	ID             string     `json:"id"`
+	Name           string     `json:"name"`
+	Prefix         string     `json:"prefix"`
+	OrganizationID *string    `json:"organizationId,omitempty"`
+	RoleID         *string    `json:"roleId,omitempty"`
+	CreatedAt      time.Time  `json:"createdAt"`
+	LastUsedAt     *time.Time `json:"lastUsedAt,omitempty"`
+	ExpiresAt      *time.Time `json:"expiresAt,omitempty"`
+	RevokedAt      *time.Time `json:"revokedAt,omitempty"`
+}
+
+// ScimTokenInput matches klock-core ScimTokenInput JSON schema.
+type ScimTokenInput struct {
+	Name           string  `json:"name"`
+	OrganizationID *string `json:"organizationId,omitempty"`
+	RoleID         *string `json:"roleId,omitempty"`
+	ExpiresAt      *string `json:"expiresAt,omitempty"`
+}
+
+// ScimTokenSecret matches klock-core ScimTokenSecret JSON schema.
+type ScimTokenSecret struct {
+	Secret string    `json:"secret"`
+	Token  ScimToken `json:"token"`
+}
+
+// Broker matches klock-core Broker JSON schema.
+type Broker struct {
+	Slug             string   `json:"slug"`
+	Protocol         string   `json:"protocol"`
+	ClientID         string   `json:"clientId,omitempty"`
+	ClientSecret     *string  `json:"clientSecret,omitempty"`
+	Issuer           string   `json:"issuer,omitempty"`
+	AuthorizationURL string   `json:"authorizationUrl,omitempty"`
+	TokenURL         string   `json:"tokenUrl,omitempty"`
+	JWKSURL          string   `json:"jwksUrl,omitempty"`
+	UserInfoURL      string   `json:"userInfoUrl,omitempty"`
+	Scopes           []string `json:"scopes,omitempty"`
+	IDPMetadataXML   *string  `json:"idpMetadataXml,omitempty"`
+	EmailDomains     []string `json:"emailDomains,omitempty"`
+	Enabled          *bool    `json:"enabled,omitempty"`
+	OrganizationID   *string  `json:"organizationId,omitempty"`
+}
+
+// DomainVerificationInput matches klock-core DomainVerificationInput JSON schema.
+type DomainVerificationInput struct {
+	Domain     string  `json:"domain"`
+	BrokerSlug *string `json:"brokerSlug,omitempty"`
+}
+
+// DomainVerification matches klock-core DomainVerification JSON schema.
+type DomainVerification struct {
+	Domain     string     `json:"domain"`
+	TxtName    string     `json:"txtName"`
+	TxtValue   string     `json:"txtValue"`
+	Verified   bool       `json:"verified"`
+	VerifiedAt *time.Time `json:"verifiedAt,omitempty"`
+	BrokerSlug *string    `json:"brokerSlug,omitempty"`
+}
+
+// AdminAPIKey matches klock-core AdminAPIKey JSON schema.
+type AdminAPIKey struct {
+	ID         string     `json:"id"`
+	Name       string     `json:"name"`
+	Prefix     string     `json:"prefix"`
+	Scopes     []string   `json:"scopes"`
+	ExpiresAt  *time.Time `json:"expiresAt,omitempty"`
+	RevokedAt  *time.Time `json:"revokedAt,omitempty"`
+	CreatedAt  *time.Time `json:"createdAt,omitempty"`
+	LastUsedAt *time.Time `json:"lastUsedAt,omitempty"`
+}
+
+// CreateAPIKeyInput matches the POST /api/v1/admin/api-keys request schema.
+type CreateAPIKeyInput struct {
+	Name      string   `json:"name"`
+	Scopes    []string `json:"scopes"`
+	ExpiresAt *string  `json:"expiresAt,omitempty"`
+}
+
+// OrgMember matches klock-core OrgMember JSON schema.
+type OrgMember struct {
+	ID     string  `json:"id"`
+	UserID string  `json:"userId"`
+	RoleID string  `json:"roleId"`
+	Source *string `json:"source,omitempty"`
+}
+
+// AdminOrganization matches klock-core AdminOrganization JSON schema.
+type AdminOrganization struct {
+	ID      string      `json:"id"`
+	Slug    string      `json:"slug"`
+	Name    string      `json:"name"`
+	Members []OrgMember `json:"members"`
+}
+
+// CreateOrganizationInput matches POST /api/v1/admin/organizations request schema.
+type CreateOrganizationInput struct {
+	Name string `json:"name"`
+	Slug string `json:"slug"`
+}
+
+// SetMemberInput matches PUT /api/v1/admin/organizations/{id}/members request schema.
+type SetMemberInput struct {
+	UserID string `json:"userId"`
+	RoleID string `json:"roleId"`
+}
+
+// SecurityPolicy matches klock-core SecurityPolicy JSON schema.
+type SecurityPolicy struct {
+	BlockBreachedPasswords        bool     `json:"blockBreachedPasswords"`
+	MaxConcurrentSessions         int      `json:"maxConcurrentSessions"`
+	SelfSignup                    bool     `json:"selfSignup"`
+	AllowedOrigins                []string `json:"allowedOrigins"`
+	BotProvider                   string   `json:"botProvider"`
+	SiteKey                       string   `json:"siteKey"`
+	BotSecret                     *string  `json:"botSecret,omitempty"`
+	AutoLinkVerifiedEmails        *bool    `json:"autoLinkVerifiedEmails,omitempty"`
+	MFAPolicy                     *string  `json:"mfaPolicy,omitempty"`
+	SMSOtpEnabled                 *bool    `json:"smsOtpEnabled,omitempty"`
+	FailedLoginLimit              *int     `json:"failedLoginLimit,omitempty"`
+	FailedLoginWindowSeconds      *int     `json:"failedLoginWindowSeconds,omitempty"`
+	LockoutSeconds                *int     `json:"lockoutSeconds,omitempty"`
+	CredentialIPRateLimit         *int     `json:"credentialIpRateLimit,omitempty"`
+	CredentialIPRateWindowSeconds *int     `json:"credentialIpRateWindowSeconds,omitempty"`
+	PreTokenWebhookURL            *string  `json:"preTokenWebhookUrl,omitempty"`
+	PreTokenWebhookSecret         *string  `json:"preTokenWebhookSecret,omitempty"`
+	PreTokenWebhookFailOpen       *bool    `json:"preTokenWebhookFailOpen,omitempty"`
+}
+
+// EmailTemplate matches klock-core EmailTemplate JSON schema.
+type EmailTemplate struct {
+	Subject string `json:"subject"`
+	Body    string `json:"body"`
+}
+
+// NotificationSettings matches klock-core NotificationSettings JSON schema.
+type NotificationSettings struct {
+	FromAddress                  string                   `json:"fromAddress"`
+	FromName                     string                   `json:"fromName"`
+	SMTPHost                     string                   `json:"smtpHost"`
+	SMTPPort                     int                      `json:"smtpPort"`
+	SMTPUsername                 string                   `json:"smtpUsername"`
+	SMTPPasswordConfigured       bool                     `json:"smtpPasswordConfigured"`
+	SMTPTLSMode                  string                   `json:"smtpTlsMode"`
+	Templates                    map[string]EmailTemplate `json:"templates"`
+	SMSProvider                  string                   `json:"smsProvider"`
+	SMSFromNumber                string                   `json:"smsFromNumber"`
+	SMSTwilioAccountSID          string                   `json:"smsTwilioAccountSid"`
+	SMSTwilioAuthTokenConfigured bool                     `json:"smsTwilioAuthTokenConfigured"`
+	SMSWebhookURL                string                   `json:"smsWebhookUrl"`
+	SMSWebhookSecretConfigured   bool                     `json:"smsWebhookSecretConfigured"`
+}
+
+// NotificationSettingsInput matches klock-core NotificationSettingsInput JSON schema.
+type NotificationSettingsInput struct {
+	FromAddress         string                   `json:"fromAddress"`
+	FromName            string                   `json:"fromName"`
+	SMTPHost            string                   `json:"smtpHost"`
+	SMTPPort            int                      `json:"smtpPort"`
+	SMTPUsername        string                   `json:"smtpUsername"`
+	SMTPPassword        *string                  `json:"smtpPassword,omitempty"`
+	SMTPTLSMode         string                   `json:"smtpTlsMode"`
+	Templates           map[string]EmailTemplate `json:"templates"`
+	SMSProvider         string                   `json:"smsProvider"`
+	SMSFromNumber       string                   `json:"smsFromNumber"`
+	SMSTwilioAccountSID string                   `json:"smsTwilioAccountSid"`
+	SMSTwilioAuthToken  *string                  `json:"smsTwilioAuthToken,omitempty"`
+	SMSWebhookURL       string                   `json:"smsWebhookUrl"`
+	SMSWebhookSecret    *string                  `json:"smsWebhookSecret,omitempty"`
+}
+
+// TenantFeatures matches klock-core TenantFeatures JSON schema.
+type TenantFeatures struct {
+	Features map[string]bool `json:"features"`
+}
