@@ -1,7 +1,9 @@
 terraform {
+  required_version = ">= 1.11.0"
   required_providers {
     klock = {
-      source = "registry.terraform.io/klock-id/klock"
+      source  = "registry.terraform.io/klock-id/klock"
+      version = "~> 0.1"
     }
     cloudflare = {
       source  = "cloudflare/cloudflare"
@@ -19,13 +21,13 @@ variable "cloudflare_account_id" {
 }
 
 variable "cloudflare_team_domain" {
-  type    = string
-  default = "klockid2026.cloudflareaccess.com"
+  type        = string
+  description = "Cloudflare Zero Trust team domain (e.g. your-team.cloudflareaccess.com)"
 }
 
 variable "klock_issuer_url" {
-  type    = string
-  default = "https://auth.klock.id/t/01a29f14-53ac-7ad2-9459-682dca81660b"
+  type        = string
+  description = "Tenant issuer URL, e.g. https://auth.klock.id/t/<tenant-id>"
 }
 
 resource "klock_oidc_client" "cloudflare_access" {

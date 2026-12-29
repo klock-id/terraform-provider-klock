@@ -8,7 +8,7 @@ Configure the provider with a tenant endpoint and a Tenant Admin API key (`klk_a
 
 ```hcl
 provider "klock" {
-  endpoint = "https://auth.klock.id/t/01a29f14-53ac-7ad2-9459-682dca81660b"
+  endpoint = "https://auth.klock.id/t/<tenant-id>"
   # Or export KLOCK_ENDPOINT and KLOCK_API_KEY
 }
 ```
@@ -23,7 +23,7 @@ provider "klock" {
 Build the binary and point OpenTofu / Terraform to it:
 
 ```sh
-GOWORK=off go build -o /Users/wayne/workspace/klock/terraform-provider-klock/terraform-provider-klock .
+GOWORK=off go build -o ./terraform-provider-klock .
 ```
 
 Add to `~/.tofurc` or `~/.terraformrc`:
@@ -31,7 +31,7 @@ Add to `~/.tofurc` or `~/.terraformrc`:
 ```hcl
 provider_installation {
   dev_overrides {
-    "registry.terraform.io/klock-id/klock" = "/Users/wayne/workspace/klock/terraform-provider-klock"
+    "registry.terraform.io/klock-id/klock" = "/path/to/terraform-provider-klock"
   }
   direct {}
 }
