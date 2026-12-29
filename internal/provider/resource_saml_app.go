@@ -4,14 +4,18 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/mapplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/klock-id/terraform-provider-klock/internal/client"
@@ -67,25 +71,44 @@ func (r *SAMLAppResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 			},
 			"name": schema.StringAttribute{
 				Required: true,
+				Validators: []validator.String{
+					validateNonEmptyString("name"),
+				},
 			},
 			"slug": schema.StringAttribute{
-				Optional: true,
-				Computed: true,
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				Validators: []validator.String{
+					validateSAMLSlugString(),
+				},
 			},
 			"entity_id": schema.StringAttribute{
 				Required: true,
+				Validators: []validator.String{
+					validateNonEmptyString("entity_id"),
+				},
 			},
 			"acs_url": schema.StringAttribute{
 				Required: true,
+				Validators: []validator.String{
+					validateHTTPSURLString("acs_url"),
+				},
 			},
 			"name_id_format": schema.StringAttribute{
-				Optional: true,
-				Computed: true,
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				Description:   "SAML NameID format: email, persistent, or transient.",
+				Validators: []validator.String{
+					validateOneOfString("name_id_format", "email", "persistent", "transient"),
+				},
 			},
 			"attribute_mapping": schema.MapAttribute{
-				Optional:    true,
-				Computed:    true,
-				ElementType: types.StringType,
+				Optional:      true,
+				Computed:      true,
+				ElementType:   types.StringType,
+				PlanModifiers: []planmodifier.Map{mapplanmodifier.UseStateForUnknown()},
 			},
 			"sign_assertion": schema.BoolAttribute{
 				Optional: true,
@@ -103,19 +126,25 @@ func (r *SAMLAppResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				Default:  booldefault.StaticBool(true),
 			},
 			"access_policy": schema.StringAttribute{
-				Optional: true,
-				Computed: true,
-				Default:  stringdefault.StaticString("everyone"),
+				Optional:    true,
+				Computed:    true,
+				Default:     stringdefault.StaticString("everyone"),
+				Description: "Access policy: everyone, assigned_roles, assigned_users, or admin_only.",
+				Validators: []validator.String{
+					validateOneOfString("access_policy", "everyone", "assigned_roles", "assigned_users", "admin_only"),
+				},
 			},
 			"allowed_role_ids": schema.ListAttribute{
-				Optional:    true,
-				Computed:    true,
-				ElementType: types.StringType,
+				Optional:      true,
+				Computed:      true,
+				ElementType:   types.StringType,
+				PlanModifiers: []planmodifier.List{listplanmodifier.UseStateForUnknown()},
 			},
 			"allowed_user_ids": schema.ListAttribute{
-				Optional:    true,
-				Computed:    true,
-				ElementType: types.StringType,
+				Optional:      true,
+				Computed:      true,
+				ElementType:   types.StringType,
+				PlanModifiers: []planmodifier.List{listplanmodifier.UseStateForUnknown()},
 			},
 			"always_display_in_ui": schema.BoolAttribute{
 				Optional: true,
@@ -185,7 +214,11 @@ func applySAMLAppDTO(m *samlAppModel, out *client.AdminSAMLApp) {
 	m.EntityID = types.StringValue(out.EntityID)
 	m.ACSURL = types.StringValue(out.ACSURL)
 	m.NameIDFormat = types.StringValue(out.NameIDFormat)
-	m.AttributeMapping = mapFromStringMap(out.AttributeMapping)
+	if len(out.AttributeMapping) == 0 {
+		m.AttributeMapping = types.MapValueMust(types.StringType, map[string]attr.Value{})
+	} else {
+		m.AttributeMapping = mapFromStringMap(out.AttributeMapping)
+	}
 	m.SignAssertion = types.BoolValue(out.SignAssertion)
 	m.SignResponse = types.BoolValue(out.SignResponse)
 	m.Enabled = types.BoolValue(out.Enabled)
@@ -269,5 +302,9 @@ func (r *SAMLAppResource) Delete(ctx context.Context, req resource.DeleteRequest
 }
 
 func (r *SAMLAppResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if err := validateImportID("saml app id", req.ID); err != nil {
+		resp.Diagnostics.AddError("Invalid Import ID", err.Error())
+		return
+	}
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
 }

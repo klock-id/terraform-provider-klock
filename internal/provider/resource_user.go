@@ -8,9 +8,12 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/klock-id/terraform-provider-klock/internal/client"
@@ -64,11 +67,16 @@ func (r *UserResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 					stringplanmodifier.RequiresReplace(),
 				},
 				Description: "User email address. Immutable after creation.",
+				Validators: []validator.String{
+					validateEmailString(),
+				},
 			},
 			"name": schema.StringAttribute{
-				Optional:    true,
-				Computed:    true,
-				Default:     stringdefault.StaticString(""),
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
 				Description: "Display name stored in publicMetadata.name.",
 			},
 			"first_name": schema.StringAttribute{
@@ -87,24 +95,36 @@ func (r *UserResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 				Optional: true,
 				Computed: true,
 				Default:  booldefault.StaticBool(true),
+				PlanModifiers: []planmodifier.Bool{
+					boolplanmodifier.RequiresReplace(),
+				},
 			},
 			"role_ids": schema.SetAttribute{
 				Optional:    true,
 				Computed:    true,
 				ElementType: types.StringType,
+				PlanModifiers: []planmodifier.Set{
+					setplanmodifier.UseStateForUnknown(),
+				},
 				Description: "Tenant role UUIDs assigned to this user.",
 			},
 			"send_setup_email": schema.BoolAttribute{
 				Optional:    true,
 				Computed:    true,
 				Default:     booldefault.StaticBool(false),
-				Description: "Send a one-time password setup email upon creation.",
+				Description: "Send a one-time password setup email upon creation. Immutable after creation.",
+				PlanModifiers: []planmodifier.Bool{
+					boolplanmodifier.RequiresReplace(),
+				},
 			},
 			"generate_setup_link": schema.BoolAttribute{
 				Optional:    true,
 				Computed:    true,
 				Default:     booldefault.StaticBool(false),
-				Description: "Generate and return a one-time setup_url upon creation.",
+				Description: "Generate and return a one-time setup_url upon creation. Immutable after creation.",
+				PlanModifiers: []planmodifier.Bool{
+					boolplanmodifier.RequiresReplace(),
+				},
 			},
 			"status": schema.StringAttribute{
 				Computed: true,
@@ -112,7 +132,7 @@ func (r *UserResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 			"setup_url": schema.StringAttribute{
 				Computed:    true,
 				Sensitive:   true,
-				Description: "One-time password setup link returned upon creation when generate_setup_link or send_setup_email is true.",
+				Description: "One-time password setup link returned upon creation when generate_setup_link or send_setup_email is true. Cleared from state after the first refresh so the one-time secret is not persisted.",
 			},
 		},
 	}
@@ -140,11 +160,12 @@ func (r *UserResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRe
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	plan.SetupURL = state.SetupURL
+	// setup_url is a one-time secret; never carry it forward across updates.
+	plan.SetupURL = types.StringNull()
 	resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
 }
 
-func applyAdminUserDTO(m *userModel, out *client.AdminUser, keepSetupURL types.String) {
+func applyAdminUserDTO(m *userModel, out *client.AdminUser) {
 	m.ID = types.StringValue(out.ID)
 	m.Email = types.StringValue(out.Email)
 	m.EmailVerified = types.BoolValue(out.EmailVerified)
@@ -156,13 +177,6 @@ func applyAdminUserDTO(m *userModel, out *client.AdminUser, keepSetupURL types.S
 	m.Name = types.StringValue(name)
 	m.FirstName = types.StringValue(firstName)
 	m.LastName = types.StringValue(lastName)
-	if out.SetupURL != "" {
-		m.SetupURL = types.StringValue(out.SetupURL)
-	} else if !keepSetupURL.IsNull() && !keepSetupURL.IsUnknown() {
-		m.SetupURL = keepSetupURL
-	} else {
-		m.SetupURL = types.StringValue("")
-	}
 }
 
 func (r *UserResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -192,7 +206,12 @@ func (r *UserResource) Create(ctx context.Context, req resource.CreateRequest, r
 		resp.Diagnostics.AddError("Error creating Klock user", err.Error())
 		return
 	}
-	applyAdminUserDTO(&plan, out, types.StringNull())
+	applyAdminUserDTO(&plan, out)
+	if out.SetupURL != "" {
+		plan.SetupURL = types.StringValue(out.SetupURL)
+	} else {
+		plan.SetupURL = types.StringNull()
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -211,7 +230,9 @@ func (r *UserResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 		resp.Diagnostics.AddError("Error reading Klock user", err.Error())
 		return
 	}
-	applyAdminUserDTO(&state, out, state.SetupURL)
+	applyAdminUserDTO(&state, out)
+	// Never persist the one-time setup link in state after creation.
+	state.SetupURL = types.StringNull()
 	if state.SendSetupEmail.IsNull() || state.SendSetupEmail.IsUnknown() {
 		state.SendSetupEmail = types.BoolValue(false)
 	}
@@ -228,27 +249,44 @@ func (r *UserResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	roleIDs := stringSliceFromSet(ctx, plan.RoleIDs, &resp.Diagnostics)
-	if resp.Diagnostics.HasError() {
+	// Merge only the keys this resource manages so unrelated public metadata
+	// written by other tools is preserved.
+	current, err := r.client.GetUser(ctx, state.ID.ValueString())
+	if err != nil {
+		resp.Diagnostics.AddError("Error reading Klock user", err.Error())
 		return
 	}
-	if roleIDs == nil {
-		roleIDs = []string{}
+	publicMeta := map[string]any{}
+	if current.PublicMetadata != nil {
+		for k, v := range current.PublicMetadata {
+			publicMeta[k] = v
+		}
 	}
-	publicMeta := map[string]any{
-		"name":      plan.Name.ValueString(),
-		"firstName": plan.FirstName.ValueString(),
-		"lastName":  plan.LastName.ValueString(),
+	if !plan.Name.IsNull() && !plan.Name.IsUnknown() {
+		publicMeta["name"] = plan.Name.ValueString()
 	}
-	out, err := r.client.UpdateUser(ctx, state.ID.ValueString(), client.UpdateUserInput{
+	publicMeta["firstName"] = plan.FirstName.ValueString()
+	publicMeta["lastName"] = plan.LastName.ValueString()
+	in := client.UpdateUserInput{
 		PublicMetadata: &publicMeta,
-		RoleIDs:        &roleIDs,
-	})
+	}
+	if !plan.RoleIDs.IsNull() && !plan.RoleIDs.IsUnknown() {
+		roleIDs := stringSliceFromSet(ctx, plan.RoleIDs, &resp.Diagnostics)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if roleIDs == nil {
+			roleIDs = []string{}
+		}
+		in.RoleIDs = &roleIDs
+	}
+	out, err := r.client.UpdateUser(ctx, state.ID.ValueString(), in)
 	if err != nil {
 		resp.Diagnostics.AddError("Error updating Klock user", err.Error())
 		return
 	}
-	applyAdminUserDTO(&plan, out, state.SetupURL)
+	applyAdminUserDTO(&plan, out)
+	plan.SetupURL = types.StringNull()
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -264,5 +302,9 @@ func (r *UserResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 }
 
 func (r *UserResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if err := validateImportID("user id", req.ID); err != nil {
+		resp.Diagnostics.AddError("Invalid Import ID", err.Error())
+		return
+	}
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
 }

@@ -4,13 +4,17 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/klock-id/terraform-provider-klock/internal/client"
@@ -25,6 +29,16 @@ type ClientScopeResource struct {
 	client *client.Client
 }
 
+var claimMapperObjectType = types.ObjectType{
+	AttrTypes: map[string]attr.Type{
+		"claim":               types.StringType,
+		"source":              types.StringType,
+		"add_to_id_token":     types.BoolType,
+		"add_to_access_token": types.BoolType,
+		"add_to_userinfo":     types.BoolType,
+	},
+}
+
 type claimMapperModel struct {
 	Claim            types.String `tfsdk:"claim"`
 	Source           types.String `tfsdk:"source"`
@@ -34,16 +48,16 @@ type claimMapperModel struct {
 }
 
 type clientScopeModel struct {
-	ID                     types.String       `tfsdk:"id"`
-	Name                   types.String       `tfsdk:"name"`
-	Description            types.String       `tfsdk:"description"`
-	Protocol               types.String       `tfsdk:"protocol"`
-	AssignedType           types.String       `tfsdk:"assigned_type"`
-	IncludeInTokenScope    types.Bool         `tfsdk:"include_in_token_scope"`
-	DisplayOnConsentScreen types.Bool         `tfsdk:"display_on_consent_screen"`
-	ConsentScreenText      types.String       `tfsdk:"consent_screen_text"`
-	Claims                 []claimMapperModel `tfsdk:"claims"`
-	BuiltIn                types.Bool         `tfsdk:"built_in"`
+	ID                     types.String `tfsdk:"id"`
+	Name                   types.String `tfsdk:"name"`
+	Description            types.String `tfsdk:"description"`
+	Protocol               types.String `tfsdk:"protocol"`
+	AssignedType           types.String `tfsdk:"assigned_type"`
+	IncludeInTokenScope    types.Bool   `tfsdk:"include_in_token_scope"`
+	DisplayOnConsentScreen types.Bool   `tfsdk:"display_on_consent_screen"`
+	ConsentScreenText      types.String `tfsdk:"consent_screen_text"`
+	Claims                 types.List   `tfsdk:"claims"`
+	BuiltIn                types.Bool   `tfsdk:"built_in"`
 }
 
 func NewClientScopeResource() resource.Resource {
@@ -67,6 +81,9 @@ func (r *ClientScopeResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"name": schema.StringAttribute{
 				Required:    true,
 				Description: "Scope name (e.g. billing or department).",
+				Validators: []validator.String{
+					validateNonEmptyString("name"),
+				},
 			},
 			"description": schema.StringAttribute{
 				Optional: true,
@@ -83,7 +100,10 @@ func (r *ClientScopeResource) Schema(_ context.Context, _ resource.SchemaRequest
 				Optional:    true,
 				Computed:    true,
 				Default:     stringdefault.StaticString("optional"),
-				Description: "Assignment behavior: default or optional.",
+				Description: "Assignment behavior: default, optional, or none.",
+				Validators: []validator.String{
+					validateOneOfString("assigned_type", "default", "optional", "none"),
+				},
 			},
 			"include_in_token_scope": schema.BoolAttribute{
 				Optional: true,
@@ -101,8 +121,10 @@ func (r *ClientScopeResource) Schema(_ context.Context, _ resource.SchemaRequest
 				Default:  stringdefault.StaticString(""),
 			},
 			"claims": schema.ListNestedAttribute{
-				Optional:    true,
-				Description: "Claim mappers attached to this scope.",
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.List{listplanmodifier.UseStateForUnknown()},
+				Description:   "Claim mappers attached to this scope. Set to [] to clear.",
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"claim": schema.StringAttribute{
@@ -149,7 +171,7 @@ func (r *ClientScopeResource) Configure(_ context.Context, req resource.Configur
 	r.client = c
 }
 
-func clientScopeInputFromModel(m clientScopeModel) client.ClientScopeInput {
+func clientScopeInputFromModel(ctx context.Context, m clientScopeModel, diags *diag.Diagnostics) client.ClientScopeInput {
 	in := client.ClientScopeInput{
 		Name:                   m.Name.ValueString(),
 		Description:            stringPtr(m.Description),
@@ -159,9 +181,11 @@ func clientScopeInputFromModel(m clientScopeModel) client.ClientScopeInput {
 		DisplayOnConsentScreen: boolPtr(m.DisplayOnConsentScreen),
 		ConsentScreenText:      stringPtr(m.ConsentScreenText),
 	}
-	if m.Claims != nil {
-		mappers := make([]client.ClientScopeClaimMapper, len(m.Claims))
-		for i, c := range m.Claims {
+	if !m.Claims.IsNull() && !m.Claims.IsUnknown() {
+		var raw []claimMapperModel
+		diags.Append(m.Claims.ElementsAs(ctx, &raw, false)...)
+		mappers := make([]client.ClientScopeClaimMapper, len(raw))
+		for i, c := range raw {
 			mappers[i] = client.ClientScopeClaimMapper{
 				Claim:            c.Claim.ValueString(),
 				Source:           c.Source.ValueString(),
@@ -175,7 +199,7 @@ func clientScopeInputFromModel(m clientScopeModel) client.ClientScopeInput {
 	return in
 }
 
-func applyClientScopeDTO(m *clientScopeModel, out *client.AdminClientScope, preserveNilClaims bool) {
+func applyClientScopeDTO(m *clientScopeModel, out *client.AdminClientScope) {
 	m.ID = types.StringValue(out.ID)
 	m.Name = types.StringValue(out.Name)
 	m.Description = types.StringValue(out.Description)
@@ -185,20 +209,17 @@ func applyClientScopeDTO(m *clientScopeModel, out *client.AdminClientScope, pres
 	m.DisplayOnConsentScreen = types.BoolValue(out.DisplayOnConsentScreen)
 	m.ConsentScreenText = types.StringValue(out.ConsentScreenText)
 	m.BuiltIn = types.BoolValue(out.BuiltIn)
-	if preserveNilClaims && len(out.Claims) == 0 && m.Claims == nil {
-		return
-	}
-	mappers := make([]claimMapperModel, len(out.Claims))
+	elems := make([]attr.Value, len(out.Claims))
 	for i, c := range out.Claims {
-		mappers[i] = claimMapperModel{
-			Claim:            types.StringValue(c.Claim),
-			Source:           types.StringValue(c.Source),
-			AddToIDToken:     types.BoolValue(c.AddToIDToken),
-			AddToAccessToken: types.BoolValue(c.AddToAccessToken),
-			AddToUserinfo:    types.BoolValue(c.AddToUserinfo),
-		}
+		elems[i] = types.ObjectValueMust(claimMapperObjectType.AttrTypes, map[string]attr.Value{
+			"claim":               types.StringValue(c.Claim),
+			"source":              types.StringValue(c.Source),
+			"add_to_id_token":     types.BoolValue(c.AddToIDToken),
+			"add_to_access_token": types.BoolValue(c.AddToAccessToken),
+			"add_to_userinfo":     types.BoolValue(c.AddToUserinfo),
+		})
 	}
-	m.Claims = mappers
+	m.Claims = types.ListValueMust(claimMapperObjectType, elems)
 }
 
 func (r *ClientScopeResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -207,12 +228,16 @@ func (r *ClientScopeResource) Create(ctx context.Context, req resource.CreateReq
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	out, err := r.client.CreateClientScope(ctx, clientScopeInputFromModel(plan))
+	in := clientScopeInputFromModel(ctx, plan, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	out, err := r.client.CreateClientScope(ctx, in)
 	if err != nil {
 		resp.Diagnostics.AddError("Error creating Klock client scope", err.Error())
 		return
 	}
-	applyClientScopeDTO(&plan, out, true)
+	applyClientScopeDTO(&plan, out)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -231,7 +256,7 @@ func (r *ClientScopeResource) Read(ctx context.Context, req resource.ReadRequest
 		resp.Diagnostics.AddError("Error reading Klock client scope", err.Error())
 		return
 	}
-	applyClientScopeDTO(&state, out, true)
+	applyClientScopeDTO(&state, out)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -242,12 +267,16 @@ func (r *ClientScopeResource) Update(ctx context.Context, req resource.UpdateReq
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	out, err := r.client.UpdateClientScope(ctx, state.ID.ValueString(), clientScopeInputFromModel(plan))
+	in := clientScopeInputFromModel(ctx, plan, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	out, err := r.client.UpdateClientScope(ctx, state.ID.ValueString(), in)
 	if err != nil {
 		resp.Diagnostics.AddError("Error updating Klock client scope", err.Error())
 		return
 	}
-	applyClientScopeDTO(&plan, out, true)
+	applyClientScopeDTO(&plan, out)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -263,5 +292,9 @@ func (r *ClientScopeResource) Delete(ctx context.Context, req resource.DeleteReq
 }
 
 func (r *ClientScopeResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if err := validateImportID("client scope id", req.ID); err != nil {
+		resp.Diagnostics.AddError("Invalid Import ID", err.Error())
+		return
+	}
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
 }

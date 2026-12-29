@@ -9,10 +9,29 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/klock-id/terraform-provider-klock/internal/client"
 )
+
+var allowedTenantFeatureKeys = map[string]bool{
+	"multiTenancy":     true,
+	"enterpriseSSO":    true,
+	"accountLinking":   true,
+	"mfa":              true,
+	"m2m":              true,
+	"attackProtection": true,
+}
+
+func validateTenantFeatureKeys(flags map[string]bool) error {
+	for key := range flags {
+		if !allowedTenantFeatureKeys[key] {
+			return fmt.Errorf("unknown feature flag %q (allowed: multiTenancy, enterpriseSSO, accountLinking, mfa, m2m, attackProtection)", key)
+		}
+	}
+	return nil
+}
 
 var (
 	_ resource.Resource                = (*TenantFeaturesResource)(nil)
@@ -26,8 +45,9 @@ type TenantFeaturesResource struct {
 }
 
 type tenantFeaturesModel struct {
-	ID       types.String `tfsdk:"id"`
-	Features types.Map    `tfsdk:"features"`
+	ID                types.String `tfsdk:"id"`
+	Features          types.Map    `tfsdk:"features"`
+	EffectiveFeatures types.Map    `tfsdk:"effective_features"`
 }
 
 func NewTenantFeaturesResource() resource.Resource {
@@ -51,6 +71,22 @@ func (r *TenantFeaturesResource) Schema(_ context.Context, _ resource.SchemaRequ
 			"features": schema.MapAttribute{
 				Required:    true,
 				ElementType: types.BoolType,
+				Validators: []validator.Map{
+					mapKeysValidatorFunc{
+						description: "Keys must be valid Klock tenant feature flags (multiTenancy, enterpriseSSO, accountLinking, mfa, m2m, attackProtection)",
+						fn: func(key string) error {
+							if !allowedTenantFeatureKeys[key] {
+								return fmt.Errorf("unknown feature flag %q (allowed: multiTenancy, enterpriseSSO, accountLinking, mfa, m2m, attackProtection)", key)
+							}
+							return nil
+						},
+					},
+				},
+			},
+			"effective_features": schema.MapAttribute{
+				Computed:    true,
+				ElementType: types.BoolType,
+				Description: "All effective tenant feature flags (multiTenancy, enterpriseSSO, accountLinking, mfa, m2m, attackProtection).",
 			},
 		},
 	}
@@ -68,6 +104,29 @@ func (r *TenantFeaturesResource) Configure(_ context.Context, req resource.Confi
 	r.client = c
 }
 
+func filterFeatureMap(configured types.Map, server map[string]bool) types.Map {
+	if configured.IsNull() || configured.IsUnknown() {
+		return mapFromBoolMap(server)
+	}
+	elems := configured.Elements()
+	filtered := make(map[string]bool, len(elems))
+	for k := range elems {
+		filtered[k] = server[k]
+	}
+	return mapFromBoolMap(filtered)
+}
+
+func effectiveFeaturesMap(server map[string]bool) types.Map {
+	all := make(map[string]bool, len(allowedTenantFeatureKeys))
+	for k := range allowedTenantFeatureKeys {
+		all[k] = server[k]
+	}
+	for k, v := range server {
+		all[k] = v
+	}
+	return mapFromBoolMap(all)
+}
+
 func (r *TenantFeaturesResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var plan tenantFeaturesModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -78,13 +137,22 @@ func (r *TenantFeaturesResource) Create(ctx context.Context, req resource.Create
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	if err := validateTenantFeatureKeys(flags); err != nil {
+		resp.Diagnostics.AddError("Invalid Klock tenant feature flag", err.Error())
+		return
+	}
+	resp.Diagnostics.AddWarning(
+		"Klock tenant features are a tenant singleton",
+		"Creating klock_tenant_features updates the existing tenant feature flags in place.",
+	)
 	out, err := r.client.UpdateTenantFeatures(ctx, client.TenantFeatures{Features: flags})
 	if err != nil {
 		resp.Diagnostics.AddError("Error configuring Klock tenant features", err.Error())
 		return
 	}
 	plan.ID = types.StringValue(tenantFeaturesSingletonID)
-	plan.Features = mapFromBoolMap(out.Features)
+	plan.Features = filterFeatureMap(plan.Features, out.Features)
+	plan.EffectiveFeatures = effectiveFeaturesMap(out.Features)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -104,7 +172,8 @@ func (r *TenantFeaturesResource) Read(ctx context.Context, req resource.ReadRequ
 		return
 	}
 	state.ID = types.StringValue(tenantFeaturesSingletonID)
-	state.Features = mapFromBoolMap(out.Features)
+	state.Features = filterFeatureMap(state.Features, out.Features)
+	state.EffectiveFeatures = effectiveFeaturesMap(out.Features)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -118,17 +187,40 @@ func (r *TenantFeaturesResource) Update(ctx context.Context, req resource.Update
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	out, err := r.client.UpdateTenantFeatures(ctx, client.TenantFeatures{Features: flags})
+	if err := validateTenantFeatureKeys(flags); err != nil {
+		resp.Diagnostics.AddError("Invalid Klock tenant feature flag", err.Error())
+		return
+	}
+	// The API merges supplied keys into the saved map. Merge with current
+	// state so omitted keys are not reset to defaults.
+	current, err := r.client.GetTenantFeatures(ctx)
+	if err != nil {
+		resp.Diagnostics.AddError("Error reading Klock tenant features", err.Error())
+		return
+	}
+	merged := make(map[string]bool, len(current.Features)+len(flags))
+	for k, v := range current.Features {
+		merged[k] = v
+	}
+	for k, v := range flags {
+		merged[k] = v
+	}
+	out, err := r.client.UpdateTenantFeatures(ctx, client.TenantFeatures{Features: merged})
 	if err != nil {
 		resp.Diagnostics.AddError("Error updating Klock tenant features", err.Error())
 		return
 	}
 	plan.ID = types.StringValue(tenantFeaturesSingletonID)
-	plan.Features = mapFromBoolMap(out.Features)
+	plan.Features = filterFeatureMap(plan.Features, out.Features)
+	plan.EffectiveFeatures = effectiveFeaturesMap(out.Features)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
-func (r *TenantFeaturesResource) Delete(_ context.Context, _ resource.DeleteRequest, _ *resource.DeleteResponse) {
+func (r *TenantFeaturesResource) Delete(_ context.Context, _ resource.DeleteRequest, resp *resource.DeleteResponse) {
+	resp.Diagnostics.AddWarning(
+		"Klock retains tenant feature flags",
+		"Klock does not expose a feature flags delete endpoint; removing klock_tenant_features from Terraform state leaves the tenant flags unchanged.",
+	)
 }
 
 func (r *TenantFeaturesResource) ImportState(ctx context.Context, _ resource.ImportStateRequest, resp *resource.ImportStateResponse) {

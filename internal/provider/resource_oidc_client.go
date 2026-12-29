@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -11,18 +12,21 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64default"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/klock-id/terraform-provider-klock/internal/client"
 )
 
 var (
-	_ resource.Resource                = (*OIDCClientResource)(nil)
-	_ resource.ResourceWithModifyPlan  = (*OIDCClientResource)(nil)
-	_ resource.ResourceWithImportState = (*OIDCClientResource)(nil)
+	_ resource.Resource                   = (*OIDCClientResource)(nil)
+	_ resource.ResourceWithValidateConfig = (*OIDCClientResource)(nil)
+	_ resource.ResourceWithModifyPlan     = (*OIDCClientResource)(nil)
+	_ resource.ResourceWithImportState    = (*OIDCClientResource)(nil)
 )
 
 type OIDCClientResource struct {
@@ -96,10 +100,16 @@ func (r *OIDCClientResource) Schema(_ context.Context, _ resource.SchemaRequest,
 					stringplanmodifier.RequiresReplace(),
 				},
 				Description: "OAuth2 client_id. Immutable after creation.",
+				Validators: []validator.String{
+					validateClientIDString(),
+				},
 			},
 			"name": schema.StringAttribute{
 				Required:    true,
 				Description: "Human-readable application name.",
+				Validators: []validator.String{
+					validateNonEmptyString("name"),
+				},
 			},
 			"confidential": schema.BoolAttribute{
 				Required: true,
@@ -112,31 +122,40 @@ func (r *OIDCClientResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				Required:    true,
 				ElementType: types.StringType,
 				Description: "Enabled OAuth2 grant types (e.g. authorization_code, refresh_token, client_credentials).",
+				Validators: []validator.List{
+					validateStringListNonEmpty("grant type"),
+				},
 			},
 			"redirect_uris": schema.ListAttribute{
 				Required:    true,
 				ElementType: types.StringType,
-				Description: "Allowed exact OAuth2 redirect URIs.",
+				Description: "Allowed exact OAuth2 redirect URIs (required non-empty when authorization_code is in grant_types).",
 			},
 			"scopes": schema.ListAttribute{
 				Required:    true,
 				ElementType: types.StringType,
 				Description: "Allowed scopes for this client.",
+				Validators: []validator.List{
+					validateStringListNonEmpty("scope"),
+				},
 			},
 			"default_scopes": schema.ListAttribute{
-				Optional:    true,
-				Computed:    true,
-				ElementType: types.StringType,
+				Optional:      true,
+				Computed:      true,
+				ElementType:   types.StringType,
+				PlanModifiers: []planmodifier.List{listplanmodifier.UseStateForUnknown()},
 			},
 			"post_logout_redirect_uris": schema.ListAttribute{
-				Optional:    true,
-				Computed:    true,
-				ElementType: types.StringType,
+				Optional:      true,
+				Computed:      true,
+				ElementType:   types.StringType,
+				PlanModifiers: []planmodifier.List{listplanmodifier.UseStateForUnknown()},
 			},
 			"web_origins": schema.ListAttribute{
-				Optional:    true,
-				Computed:    true,
-				ElementType: types.StringType,
+				Optional:      true,
+				Computed:      true,
+				ElementType:   types.StringType,
+				PlanModifiers: []planmodifier.List{listplanmodifier.UseStateForUnknown()},
 			},
 			"require_pkce": schema.BoolAttribute{
 				Optional: true,
@@ -229,14 +248,16 @@ func (r *OIDCClientResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				Default:  stringdefault.StaticString("everyone"),
 			},
 			"allowed_roles": schema.ListAttribute{
-				Optional:    true,
-				Computed:    true,
-				ElementType: types.StringType,
+				Optional:      true,
+				Computed:      true,
+				ElementType:   types.StringType,
+				PlanModifiers: []planmodifier.List{listplanmodifier.UseStateForUnknown()},
 			},
 			"allowed_user_ids": schema.ListAttribute{
-				Optional:    true,
-				Computed:    true,
-				ElementType: types.StringType,
+				Optional:      true,
+				Computed:      true,
+				ElementType:   types.StringType,
+				PlanModifiers: []planmodifier.List{listplanmodifier.UseStateForUnknown()},
 			},
 			"access_token_ttl_seconds": schema.Int64Attribute{
 				Optional: true,
@@ -265,9 +286,13 @@ func (r *OIDCClientResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				Description: "ID token signing algorithm (e.g. RS256 or EdDSA; empty uses tenant default).",
 			},
 			"token_endpoint_auth_method": schema.StringAttribute{
-				Optional:    true,
-				Computed:    true,
-				Description: "Token endpoint auth method: client_secret_basic, client_secret_post, private_key_jwt, or none.",
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				Description:   "Token endpoint auth method: client_secret_basic, client_secret_post, client_secret_both, private_key_jwt, or none. Defaults to client_secret_basic for confidential clients and none for public clients.",
+				Validators: []validator.String{
+					validateOneOfString("token_endpoint_auth_method", "client_secret_basic", "client_secret_post", "client_secret_both", "private_key_jwt", "none"),
+				},
 			},
 			"jwks_uri": schema.StringAttribute{
 				Optional: true,
@@ -306,6 +331,60 @@ func (r *OIDCClientResource) Configure(_ context.Context, req resource.Configure
 	r.client = c
 }
 
+func (r *OIDCClientResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var cfg oidcClientModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if cfg.GrantTypes.IsNull() || cfg.GrantTypes.IsUnknown() || cfg.RedirectURIs.IsNull() || cfg.RedirectURIs.IsUnknown() {
+		return
+	}
+	var grantElems []types.String
+	resp.Diagnostics.Append(cfg.GrantTypes.ElementsAs(ctx, &grantElems, false)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	hasAuthCode := false
+	for _, g := range grantElems {
+		if g.IsUnknown() {
+			return
+		}
+		if !g.IsNull() && g.ValueString() == "authorization_code" {
+			hasAuthCode = true
+		}
+	}
+	if !hasAuthCode {
+		return
+	}
+	var uriElems []types.String
+	resp.Diagnostics.Append(cfg.RedirectURIs.ElementsAs(ctx, &uriElems, false)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if len(uriElems) == 0 {
+		resp.Diagnostics.AddAttributeError(
+			path.Root("redirect_uris"),
+			"Invalid redirect_uris",
+			"redirect_uris must contain at least one value when authorization_code is in grant_types",
+		)
+		return
+	}
+	for _, u := range uriElems {
+		if u.IsUnknown() {
+			continue
+		}
+		if u.IsNull() || strings.TrimSpace(u.ValueString()) == "" {
+			resp.Diagnostics.AddAttributeError(
+				path.Root("redirect_uris"),
+				"Invalid redirect_uris",
+				"redirect_uris must not contain empty values",
+			)
+			return
+		}
+	}
+}
+
 func (r *OIDCClientResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
 		return
@@ -320,6 +399,10 @@ func (r *OIDCClientResource) ModifyPlan(ctx context.Context, req resource.Modify
 		plan.ClientSecret = state.ClientSecret
 	} else {
 		plan.ClientSecret = types.StringUnknown()
+	}
+	// Preserve the server-assigned auth method when the user did not set it.
+	if plan.TokenEndpointAuthMethod.IsNull() && !state.TokenEndpointAuthMethod.IsNull() {
+		plan.TokenEndpointAuthMethod = state.TokenEndpointAuthMethod
 	}
 	resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
 }
@@ -469,6 +552,10 @@ func (r *OIDCClientResource) Update(ctx context.Context, req resource.UpdateRequ
 	if !plan.SecretVersion.Equal(state.SecretVersion) {
 		rotated, err := r.client.RotateClientSecret(ctx, state.ID.ValueString())
 		if err != nil {
+			// The update already succeeded; persist the refreshed state so the
+			// next plan does not repeat the update.
+			applyAdminClientDTO(&state, out)
+			resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 			resp.Diagnostics.AddError("Error rotating Klock OIDC client secret", err.Error())
 			return
 		}
@@ -491,5 +578,9 @@ func (r *OIDCClientResource) Delete(ctx context.Context, req resource.DeleteRequ
 }
 
 func (r *OIDCClientResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if err := validateImportID("client id", req.ID); err != nil {
+		resp.Diagnostics.AddError("Invalid Import ID", err.Error())
+		return
+	}
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
 }

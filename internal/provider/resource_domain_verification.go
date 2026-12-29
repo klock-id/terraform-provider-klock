@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/klock-id/terraform-provider-klock/internal/client"
@@ -57,10 +59,19 @@ func (r *DomainVerificationResource) Schema(_ context.Context, _ resource.Schema
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
 				},
+				Validators: []validator.String{
+					validateDomainString(),
+				},
 			},
 			"broker_slug": schema.StringAttribute{
-				Optional:    true,
-				Description: "Optional enterprise broker slug to bind once the domain is verified.",
+				Optional: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
+				},
+				Description: "Optional enterprise broker slug to bind once the domain is verified. Set to null to clear routing.",
+				Validators: []validator.String{
+					validateSlugString("broker_slug"),
+				},
 			},
 			"txt_name": schema.StringAttribute{
 				Computed: true,
@@ -136,10 +147,20 @@ func (r *DomainVerificationResource) Read(ctx context.Context, req resource.Read
 	if domain == "" {
 		domain = state.ID.ValueString()
 	}
-	out, err := r.client.VerifyEmailDomain(ctx, client.DomainVerificationInput{
-		Domain:     domain,
-		BrokerSlug: stringPtr(state.BrokerSlug),
-	})
+	out, err := r.client.GetEmailDomain(ctx, domain)
+	if errors.Is(err, client.ErrUnsupported) {
+		if state.TxtName.IsNull() {
+			resp.Diagnostics.AddError(
+				"Domain verification import not supported by server",
+				"This Klock server does not expose a read-only GET /api/v1/admin/domain-verifications/{domain} endpoint, so existing domain verifications cannot be imported without mutating server state.",
+			)
+			return
+		}
+		// Legacy servers only expose the mutating POST endpoint; keep prior state
+		// rather than mutating server state during Read.
+		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+		return
+	}
 	if client.IsNotFound(err) {
 		resp.State.RemoveResource(ctx)
 		return
@@ -153,27 +174,39 @@ func (r *DomainVerificationResource) Read(ctx context.Context, req resource.Read
 }
 
 func (r *DomainVerificationResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var plan domainVerificationModel
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	var state domainVerificationModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	out, err := r.client.VerifyEmailDomain(ctx, client.DomainVerificationInput{
-		Domain:     plan.Domain.ValueString(),
-		BrokerSlug: stringPtr(plan.BrokerSlug),
-	})
-	if err != nil {
-		resp.Diagnostics.AddError("Error updating Klock domain verification", err.Error())
-		return
-	}
-	applyDomainVerificationToModel(out, &plan)
-	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	// All configurable attributes (domain and broker_slug) have RequiresReplace;
+	// this is a defensive no-op preserving prior state if Terraform invokes Update.
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
-func (r *DomainVerificationResource) Delete(_ context.Context, _ resource.DeleteRequest, _ *resource.DeleteResponse) {
+func (r *DomainVerificationResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var state domainVerificationModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if state.BrokerSlug.IsNull() || state.BrokerSlug.IsUnknown() || state.BrokerSlug.ValueString() == "" {
+		return
+	}
+	if err := r.client.RemoveDomainFromBroker(ctx, state.BrokerSlug.ValueString(), state.Domain.ValueString()); err != nil {
+		resp.Diagnostics.AddError("Error clearing Klock domain routing", err.Error())
+	}
 }
 
 func (r *DomainVerificationResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if err := validateImportID("domain", req.ID); err != nil {
+		resp.Diagnostics.AddError("Invalid Import ID", err.Error())
+		return
+	}
+	if err := validateDomainValue(req.ID); err != nil {
+		resp.Diagnostics.AddError("Invalid Import ID", err.Error())
+		return
+	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("domain"), req.ID)...)
 }
