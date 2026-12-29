@@ -4,17 +4,18 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listdefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64default"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setdefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/klock-id/terraform-provider-klock/internal/client"
@@ -32,21 +33,23 @@ type BrokerResource struct {
 }
 
 type brokerModel struct {
-	ID               types.String `tfsdk:"id"`
-	Slug             types.String `tfsdk:"slug"`
-	Protocol         types.String `tfsdk:"protocol"`
-	ClientID         types.String `tfsdk:"client_id"`
-	ClientSecret     types.String `tfsdk:"client_secret"`
-	Issuer           types.String `tfsdk:"issuer"`
-	AuthorizationURL types.String `tfsdk:"authorization_url"`
-	TokenURL         types.String `tfsdk:"token_url"`
-	JWKSURL          types.String `tfsdk:"jwks_url"`
-	UserInfoURL      types.String `tfsdk:"user_info_url"`
-	Scopes           types.List   `tfsdk:"scopes"`
-	IDPMetadataXML   types.String `tfsdk:"idp_metadata_xml"`
-	EmailDomains     types.Set    `tfsdk:"email_domains"`
-	Enabled          types.Bool   `tfsdk:"enabled"`
-	OrganizationID   types.String `tfsdk:"organization_id"`
+	ID                    types.String `tfsdk:"id"`
+	Slug                  types.String `tfsdk:"slug"`
+	Protocol              types.String `tfsdk:"protocol"`
+	ClientID              types.String `tfsdk:"client_id"`
+	ClientSecret          types.String `tfsdk:"client_secret"`
+	ClientSecretVersion   types.Int64  `tfsdk:"client_secret_version"`
+	Issuer                types.String `tfsdk:"issuer"`
+	AuthorizationURL      types.String `tfsdk:"authorization_url"`
+	TokenURL              types.String `tfsdk:"token_url"`
+	JWKSURL               types.String `tfsdk:"jwks_url"`
+	UserInfoURL           types.String `tfsdk:"user_info_url"`
+	Scopes                types.List   `tfsdk:"scopes"`
+	IDPMetadataXML        types.String `tfsdk:"idp_metadata_xml"`
+	IDPMetadataXMLVersion types.Int64  `tfsdk:"idp_metadata_xml_version"`
+	EmailDomains          types.Set    `tfsdk:"email_domains"`
+	Enabled               types.Bool   `tfsdk:"enabled"`
+	OrganizationID        types.String `tfsdk:"organization_id"`
 }
 
 func NewBrokerResource() resource.Resource {
@@ -73,63 +76,105 @@ func (r *BrokerResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 					stringplanmodifier.RequiresReplace(),
 				},
 				Description: "Unique connector slug (letters, digits, hyphens, underscores).",
+				Validators: []validator.String{
+					validateSlugString("slug"),
+				},
 			},
 			"protocol": schema.StringAttribute{
-				Required:    true,
+				Required: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
+				},
 				Description: "Connector protocol: google, github, oidc, oauth2, or saml.",
+				Validators: []validator.String{
+					validateOneOfString("protocol", "google", "github", "oidc", "oauth2", "saml"),
+				},
 			},
 			"client_id": schema.StringAttribute{
 				Optional: true,
 				Computed: true,
 				Default:  stringdefault.StaticString(""),
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
+				},
 			},
 			"client_secret": schema.StringAttribute{
 				Optional:    true,
 				Sensitive:   true,
-				Description: "OAuth2/OIDC client secret (write-only).",
+				WriteOnly:   true,
+				Description: "OAuth2/OIDC client secret (write-only; never stored in Terraform state).",
+			},
+			"client_secret_version": schema.Int64Attribute{
+				Optional:    true,
+				Computed:    true,
+				Default:     int64default.StaticInt64(1),
+				Description: "Increment to update the write-only client_secret.",
 			},
 			"issuer": schema.StringAttribute{
 				Optional: true,
 				Computed: true,
 				Default:  stringdefault.StaticString(""),
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
+				},
 			},
 			"authorization_url": schema.StringAttribute{
 				Optional: true,
 				Computed: true,
 				Default:  stringdefault.StaticString(""),
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
+				},
 			},
 			"token_url": schema.StringAttribute{
 				Optional: true,
 				Computed: true,
 				Default:  stringdefault.StaticString(""),
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
+				},
 			},
 			"jwks_url": schema.StringAttribute{
 				Optional: true,
 				Computed: true,
 				Default:  stringdefault.StaticString(""),
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
+				},
 			},
 			"user_info_url": schema.StringAttribute{
 				Optional: true,
 				Computed: true,
 				Default:  stringdefault.StaticString(""),
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
+				},
 			},
 			"scopes": schema.ListAttribute{
-				Optional:    true,
-				Computed:    true,
-				ElementType: types.StringType,
-				Default:     listdefault.StaticValue(types.ListValueMust(types.StringType, []attr.Value{})),
+				Optional:      true,
+				Computed:      true,
+				ElementType:   types.StringType,
+				PlanModifiers: []planmodifier.List{listplanmodifier.UseStateForUnknown()},
+				Description:   "OAuth2/OIDC scopes. Set to [] to clear.",
 			},
 			"idp_metadata_xml": schema.StringAttribute{
 				Optional:    true,
 				Sensitive:   true,
-				Description: "SAML IdP metadata XML (write-only).",
+				WriteOnly:   true,
+				Description: "SAML IdP metadata XML (write-only; never stored in Terraform state).",
 			},
-			"email_domains": schema.SetAttribute{
+			"idp_metadata_xml_version": schema.Int64Attribute{
 				Optional:    true,
 				Computed:    true,
-				ElementType: types.StringType,
-				Default:     setdefault.StaticValue(types.SetValueMust(types.StringType, []attr.Value{})),
-				Description: "Verified email domains routed to this broker for Home Realm Discovery.",
+				Default:     int64default.StaticInt64(1),
+				Description: "Increment to update the write-only idp_metadata_xml.",
+			},
+			"email_domains": schema.SetAttribute{
+				Optional:      true,
+				Computed:      true,
+				ElementType:   types.StringType,
+				PlanModifiers: []planmodifier.Set{setplanmodifier.UseStateForUnknown()},
+				Description:   "Verified email domains routed to this broker for Home Realm Discovery. Set to [] to clear.",
 			},
 			"enabled": schema.BoolAttribute{
 				Optional: true,
@@ -139,6 +184,9 @@ func (r *BrokerResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 			"organization_id": schema.StringAttribute{
 				Optional:    true,
 				Description: "Optional organization UUID assigned to users signing in via this broker.",
+				Validators: []validator.String{
+					validateUUIDString("organization_id"),
+				},
 			},
 		},
 	}
@@ -172,9 +220,9 @@ func buildBrokerInput(ctx context.Context, plan brokerModel, prev *brokerModel, 
 		TokenURL:         plan.TokenURL.ValueString(),
 		JWKSURL:          plan.JWKSURL.ValueString(),
 		UserInfoURL:      plan.UserInfoURL.ValueString(),
-		Scopes:           stringSliceFromList(ctx, plan.Scopes, diags),
+		Scopes:           stringSlicePtrFromList(ctx, plan.Scopes, diags),
 		IDPMetadataXML:   stringPtr(plan.IDPMetadataXML),
-		EmailDomains:     stringSliceFromSet(ctx, plan.EmailDomains, diags),
+		EmailDomains:     stringSlicePtrFromSet(ctx, plan.EmailDomains, diags),
 		Enabled:          boolPtr(plan.Enabled),
 		OrganizationID:   orgID,
 	}
@@ -190,8 +238,16 @@ func applyBrokerToModel(b *client.Broker, m *brokerModel) {
 	m.TokenURL = types.StringValue(b.TokenURL)
 	m.JWKSURL = types.StringValue(b.JWKSURL)
 	m.UserInfoURL = types.StringValue(b.UserInfoURL)
-	m.Scopes = listFromStringSlice(b.Scopes)
-	m.EmailDomains = setFromStringSlice(b.EmailDomains)
+	scopes := []string{}
+	if b.Scopes != nil {
+		scopes = *b.Scopes
+	}
+	m.Scopes = listFromStringSlice(scopes)
+	domains := []string{}
+	if b.EmailDomains != nil {
+		domains = *b.EmailDomains
+	}
+	m.EmailDomains = setFromStringSlice(domains)
 	enabled := true
 	if b.Enabled != nil {
 		enabled = *b.Enabled
@@ -205,16 +261,31 @@ func applyBrokerToModel(b *client.Broker, m *brokerModel) {
 }
 
 func (r *BrokerResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
-	var plan brokerModel
+	var plan, cfg brokerModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+	// Write-only secrets are only available from configuration.
+	plan.ClientSecret = cfg.ClientSecret
+	plan.IDPMetadataXML = cfg.IDPMetadataXML
+	slug := plan.Slug.ValueString()
+	if _, err := r.client.GetBroker(ctx, slug); err == nil {
+		resp.Diagnostics.AddError(
+			"Klock broker already exists",
+			fmt.Sprintf("A broker with slug %q already exists. Import it or choose a different slug.", slug),
+		)
+		return
+	} else if !client.IsNotFound(err) {
+		resp.Diagnostics.AddError("Error checking existing Klock broker", err.Error())
 		return
 	}
 	in := buildBrokerInput(ctx, plan, nil, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	out, err := r.client.SaveBroker(ctx, plan.Slug.ValueString(), in)
+	out, err := r.client.SaveBroker(ctx, slug, in)
 	if err != nil {
 		resp.Diagnostics.AddError("Error creating Klock broker", err.Error())
 		return
@@ -243,15 +314,51 @@ func (r *BrokerResource) Read(ctx context.Context, req resource.ReadRequest, res
 		return
 	}
 	applyBrokerToModel(out, &state)
+	if state.ClientSecretVersion.IsNull() || state.ClientSecretVersion.IsUnknown() {
+		state.ClientSecretVersion = types.Int64Value(1)
+	}
+	if state.IDPMetadataXMLVersion.IsNull() || state.IDPMetadataXMLVersion.IsUnknown() {
+		state.IDPMetadataXMLVersion = types.Int64Value(1)
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
 func (r *BrokerResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var plan, state brokerModel
+	var plan, state, cfg brokerModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
 	if resp.Diagnostics.HasError() {
 		return
+	}
+	clientSecretVersionChanged := !plan.ClientSecretVersion.Equal(state.ClientSecretVersion)
+	if clientSecretVersionChanged && cfg.ClientSecret.IsNull() {
+		resp.Diagnostics.AddAttributeError(
+			path.Root("client_secret"),
+			"Missing client_secret for version change",
+			"client_secret_version changed, but client_secret is not set in configuration. Set client_secret to update the broker client secret.",
+		)
+	}
+	idpMetadataVersionChanged := !plan.IDPMetadataXMLVersion.Equal(state.IDPMetadataXMLVersion)
+	if idpMetadataVersionChanged && cfg.IDPMetadataXML.IsNull() {
+		resp.Diagnostics.AddAttributeError(
+			path.Root("idp_metadata_xml"),
+			"Missing idp_metadata_xml for version change",
+			"idp_metadata_xml_version changed, but idp_metadata_xml is not set in configuration. Set idp_metadata_xml to update the SAML IdP metadata.",
+		)
+	}
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if clientSecretVersionChanged {
+		plan.ClientSecret = cfg.ClientSecret
+	} else {
+		plan.ClientSecret = types.StringNull()
+	}
+	if idpMetadataVersionChanged {
+		plan.IDPMetadataXML = cfg.IDPMetadataXML
+	} else {
+		plan.IDPMetadataXML = types.StringNull()
 	}
 	in := buildBrokerInput(ctx, plan, &state, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
@@ -278,6 +385,14 @@ func (r *BrokerResource) Delete(ctx context.Context, req resource.DeleteRequest,
 }
 
 func (r *BrokerResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if err := validateImportID("broker slug", req.ID); err != nil {
+		resp.Diagnostics.AddError("Invalid Import ID", err.Error())
+		return
+	}
+	if !slugPattern.MatchString(req.ID) {
+		resp.Diagnostics.AddError("Invalid Import ID", "broker slug must be 1-64 letters, digits, hyphens, or underscores")
+		return
+	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("slug"), req.ID)...)
 }

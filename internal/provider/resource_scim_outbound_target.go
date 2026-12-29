@@ -10,10 +10,12 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64default"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/klock-id/terraform-provider-klock/internal/client"
@@ -34,6 +36,7 @@ type scimOutboundTargetModel struct {
 	BaseURL           types.String `tfsdk:"base_url"`
 	AuthType          types.String `tfsdk:"auth_type"`
 	Secret            types.String `tfsdk:"secret"`
+	SecretVersion     types.Int64  `tfsdk:"secret_version"`
 	OAuthTokenURL     types.String `tfsdk:"oauth_token_url"`
 	OAuthClientID     types.String `tfsdk:"oauth_client_id"`
 	OAuthScopes       types.String `tfsdk:"oauth_scopes"`
@@ -68,21 +71,38 @@ func (r *SCIMOutboundTargetResource) Schema(_ context.Context, _ resource.Schema
 			"name": schema.StringAttribute{
 				Required:    true,
 				Description: "Display name for the outbound SCIM target.",
+				Validators: []validator.String{
+					validateNonEmptyString("name"),
+				},
 			},
 			"base_url": schema.StringAttribute{
 				Required:    true,
 				Description: "HTTPS SCIM 2.0 base URL.",
+				Validators: []validator.String{
+					validateHTTPSURLString("base_url"),
+					validateNoTrailingSlash("base_url"),
+				},
 			},
 			"auth_type": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
 				Default:     stringdefault.StaticString("bearer"),
 				Description: "Authentication type: bearer or oauth2_client_credentials.",
+				Validators: []validator.String{
+					validateOneOfString("auth_type", "bearer", "oauth2_client_credentials"),
+				},
 			},
 			"secret": schema.StringAttribute{
 				Optional:    true,
 				Sensitive:   true,
-				Description: "Bearer token or OAuth2 client secret (required on create; write-only on update).",
+				WriteOnly:   true,
+				Description: "Bearer token or OAuth2 client secret (required on create; write-only, never stored in Terraform state). The Klock API does not support clearing a stored secret in place; replace the target to remove it.",
+			},
+			"secret_version": schema.Int64Attribute{
+				Optional:    true,
+				Computed:    true,
+				Default:     int64default.StaticInt64(1),
+				Description: "Increment to update the write-only secret.",
 			},
 			"oauth_token_url": schema.StringAttribute{
 				Optional:    true,
@@ -122,12 +142,18 @@ func (r *SCIMOutboundTargetResource) Schema(_ context.Context, _ resource.Schema
 				Computed:    true,
 				Default:     stringdefault.StaticString("deactivate"),
 				Description: "Deprovisioning behavior: deactivate or delete.",
+				Validators: []validator.String{
+					validateOneOfString("deprovision_action", "deactivate", "delete"),
+				},
 			},
 			"scope_mode": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
 				Default:     stringdefault.StaticString("all_users"),
 				Description: "Provisioning scope: all_users, assigned_roles, or app_policy.",
+				Validators: []validator.String{
+					validateOneOfString("scope_mode", "all_users", "assigned_roles", "app_policy"),
+				},
 			},
 			"allowed_role_ids": schema.SetAttribute{
 				Optional:    true,
@@ -139,10 +165,16 @@ func (r *SCIMOutboundTargetResource) Schema(_ context.Context, _ resource.Schema
 			"oauth_client_id_ref": schema.StringAttribute{
 				Optional:    true,
 				Description: "Linked OIDC client UUID when scope_mode is app_policy.",
+				Validators: []validator.String{
+					validateUUIDString("oauth_client_id_ref"),
+				},
 			},
 			"saml_app_id_ref": schema.StringAttribute{
 				Optional:    true,
 				Description: "Linked SAML app UUID when scope_mode is app_policy.",
+				Validators: []validator.String{
+					validateUUIDString("saml_app_id_ref"),
+				},
 			},
 		},
 	}
@@ -207,11 +239,13 @@ func applyOutboundSCIMToModel(out *client.OutboundScimTarget, m *scimOutboundTar
 }
 
 func (r *SCIMOutboundTargetResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
-	var plan scimOutboundTargetModel
+	var plan, cfg scimOutboundTargetModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	plan.Secret = cfg.Secret
 	in := buildOutboundSCIMInput(ctx, plan, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
@@ -241,15 +275,36 @@ func (r *SCIMOutboundTargetResource) Read(ctx context.Context, req resource.Read
 		return
 	}
 	applyOutboundSCIMToModel(out, &state)
+	if state.SecretVersion.IsNull() || state.SecretVersion.IsUnknown() {
+		state.SecretVersion = types.Int64Value(1)
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
 func (r *SCIMOutboundTargetResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var plan, state scimOutboundTargetModel
+	var plan, state, cfg scimOutboundTargetModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
 	if resp.Diagnostics.HasError() {
 		return
+	}
+	secretVersionChanged := !plan.SecretVersion.Equal(state.SecretVersion)
+	if secretVersionChanged && cfg.Secret.IsNull() {
+		resp.Diagnostics.AddAttributeError(
+			path.Root("secret"),
+			"Missing secret for version change",
+			"secret_version changed, but secret is not set in configuration. Set secret to update the SCIM outbound target credential.",
+		)
+		return
+	}
+	endpointChanged := !plan.BaseURL.Equal(state.BaseURL) ||
+		!plan.OAuthTokenURL.Equal(state.OAuthTokenURL) ||
+		!plan.AuthType.Equal(state.AuthType)
+	if secretVersionChanged || (endpointChanged && !cfg.Secret.IsNull() && !cfg.Secret.IsUnknown()) {
+		plan.Secret = cfg.Secret
+	} else {
+		plan.Secret = types.StringNull()
 	}
 	in := buildOutboundSCIMInput(ctx, plan, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
@@ -276,5 +331,9 @@ func (r *SCIMOutboundTargetResource) Delete(ctx context.Context, req resource.De
 }
 
 func (r *SCIMOutboundTargetResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if err := validateImportID("scim target id", req.ID); err != nil {
+		resp.Diagnostics.AddError("Invalid Import ID", err.Error())
+		return
+	}
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
 }

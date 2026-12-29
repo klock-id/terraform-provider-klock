@@ -10,7 +10,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64default"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/mapdefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/mapplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
@@ -50,6 +51,7 @@ type notificationSettingsModel struct {
 	SMTPPort                     types.Int64  `tfsdk:"smtp_port"`
 	SMTPUsername                 types.String `tfsdk:"smtp_username"`
 	SMTPPassword                 types.String `tfsdk:"smtp_password"`
+	SMTPPasswordVersion          types.Int64  `tfsdk:"smtp_password_version"`
 	SMTPPasswordConfigured       types.Bool   `tfsdk:"smtp_password_configured"`
 	SMTPTLSMode                  types.String `tfsdk:"smtp_tls_mode"`
 	Templates                    types.Map    `tfsdk:"templates"`
@@ -57,9 +59,11 @@ type notificationSettingsModel struct {
 	SMSFromNumber                types.String `tfsdk:"sms_from_number"`
 	SMSTwilioAccountSID          types.String `tfsdk:"sms_twilio_account_sid"`
 	SMSTwilioAuthToken           types.String `tfsdk:"sms_twilio_auth_token"`
+	SMSTwilioAuthTokenVersion    types.Int64  `tfsdk:"sms_twilio_auth_token_version"`
 	SMSTwilioAuthTokenConfigured types.Bool   `tfsdk:"sms_twilio_auth_token_configured"`
 	SMSWebhookURL                types.String `tfsdk:"sms_webhook_url"`
 	SMSWebhookSecret             types.String `tfsdk:"sms_webhook_secret"`
+	SMSWebhookSecretVersion      types.Int64  `tfsdk:"sms_webhook_secret_version"`
 	SMSWebhookSecretConfigured   types.Bool   `tfsdk:"sms_webhook_secret_configured"`
 }
 
@@ -82,46 +86,54 @@ func (r *NotificationSettingsResource) Schema(_ context.Context, _ resource.Sche
 				},
 			},
 			"from_address": schema.StringAttribute{
-				Optional: true,
-				Computed: true,
-				Default:  stringdefault.StaticString(""),
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"from_name": schema.StringAttribute{
-				Optional: true,
-				Computed: true,
-				Default:  stringdefault.StaticString(""),
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"smtp_host": schema.StringAttribute{
-				Optional: true,
-				Computed: true,
-				Default:  stringdefault.StaticString(""),
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"smtp_port": schema.Int64Attribute{
-				Optional: true,
-				Computed: true,
-				Default:  int64default.StaticInt64(0),
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
 			},
 			"smtp_username": schema.StringAttribute{
-				Optional: true,
-				Computed: true,
-				Default:  stringdefault.StaticString(""),
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"smtp_password": schema.StringAttribute{
-				Optional:  true,
-				Sensitive: true,
+				Optional:    true,
+				Sensitive:   true,
+				WriteOnly:   true,
+				Description: "SMTP password (write-only; never stored in Terraform state).",
+			},
+			"smtp_password_version": schema.Int64Attribute{
+				Optional:    true,
+				Computed:    true,
+				Default:     int64default.StaticInt64(1),
+				Description: "Increment to update the write-only smtp_password.",
 			},
 			"smtp_password_configured": schema.BoolAttribute{
 				Computed: true,
 			},
 			"smtp_tls_mode": schema.StringAttribute{
-				Optional: true,
-				Computed: true,
-				Default:  stringdefault.StaticString("starttls"),
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"templates": schema.MapNestedAttribute{
-				Optional: true,
-				Computed: true,
-				Default:  mapdefault.StaticValue(types.MapValueMust(emailTemplateObjectType, map[string]attr.Value{})),
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.Map{mapplanmodifier.UseStateForUnknown()},
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"subject": schema.StringAttribute{
@@ -138,35 +150,51 @@ func (r *NotificationSettingsResource) Schema(_ context.Context, _ resource.Sche
 				},
 			},
 			"sms_provider": schema.StringAttribute{
-				Optional: true,
-				Computed: true,
-				Default:  stringdefault.StaticString("none"),
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"sms_from_number": schema.StringAttribute{
-				Optional: true,
-				Computed: true,
-				Default:  stringdefault.StaticString(""),
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"sms_twilio_account_sid": schema.StringAttribute{
-				Optional: true,
-				Computed: true,
-				Default:  stringdefault.StaticString(""),
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"sms_twilio_auth_token": schema.StringAttribute{
-				Optional:  true,
-				Sensitive: true,
+				Optional:    true,
+				Sensitive:   true,
+				WriteOnly:   true,
+				Description: "Twilio auth token (write-only; never stored in Terraform state).",
+			},
+			"sms_twilio_auth_token_version": schema.Int64Attribute{
+				Optional:    true,
+				Computed:    true,
+				Default:     int64default.StaticInt64(1),
+				Description: "Increment to update the write-only sms_twilio_auth_token.",
 			},
 			"sms_twilio_auth_token_configured": schema.BoolAttribute{
 				Computed: true,
 			},
 			"sms_webhook_url": schema.StringAttribute{
-				Optional: true,
-				Computed: true,
-				Default:  stringdefault.StaticString(""),
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"sms_webhook_secret": schema.StringAttribute{
-				Optional:  true,
-				Sensitive: true,
+				Optional:    true,
+				Sensitive:   true,
+				WriteOnly:   true,
+				Description: "SMS webhook secret (write-only; never stored in Terraform state).",
+			},
+			"sms_webhook_secret_version": schema.Int64Attribute{
+				Optional:    true,
+				Computed:    true,
+				Default:     int64default.StaticInt64(1),
+				Description: "Increment to update the write-only sms_webhook_secret.",
 			},
 			"sms_webhook_secret_configured": schema.BoolAttribute{
 				Computed: true,
@@ -187,34 +215,83 @@ func (r *NotificationSettingsResource) Configure(_ context.Context, req resource
 	r.client = c
 }
 
-func buildNotificationSettingsInput(ctx context.Context, m notificationSettingsModel, diags *diag.Diagnostics) client.NotificationSettingsInput {
-	rawTemplates := make(map[string]emailTemplateModel)
-	if !m.Templates.IsNull() && !m.Templates.IsUnknown() {
-		diags.Append(m.Templates.ElementsAs(ctx, &rawTemplates, false)...)
+func buildNotificationSettingsInput(ctx context.Context, current *client.NotificationSettings, m notificationSettingsModel, diags *diag.Diagnostics) client.NotificationSettingsInput {
+	in := client.NotificationSettingsInput{
+		SMTPTLSMode: "starttls",
+		SMSProvider: "none",
+		Templates:   map[string]client.EmailTemplate{},
 	}
-	templates := make(map[string]client.EmailTemplate, len(rawTemplates))
-	for k, v := range rawTemplates {
-		templates[k] = client.EmailTemplate{
-			Subject: v.Subject.ValueString(),
-			Body:    v.Body.ValueString(),
+	if current != nil {
+		in.FromAddress = current.FromAddress
+		in.FromName = current.FromName
+		in.SMTPHost = current.SMTPHost
+		in.SMTPPort = current.SMTPPort
+		in.SMTPUsername = current.SMTPUsername
+		if current.SMTPTLSMode != "" {
+			in.SMTPTLSMode = current.SMTPTLSMode
 		}
+		if current.Templates != nil {
+			in.Templates = current.Templates
+		}
+		if current.SMSProvider != "" {
+			in.SMSProvider = current.SMSProvider
+		}
+		in.SMSFromNumber = current.SMSFromNumber
+		in.SMSTwilioAccountSID = current.SMSTwilioAccountSID
+		in.SMSWebhookURL = current.SMSWebhookURL
 	}
-	return client.NotificationSettingsInput{
-		FromAddress:         m.FromAddress.ValueString(),
-		FromName:            m.FromName.ValueString(),
-		SMTPHost:            m.SMTPHost.ValueString(),
-		SMTPPort:            int(m.SMTPPort.ValueInt64()),
-		SMTPUsername:        m.SMTPUsername.ValueString(),
-		SMTPPassword:        stringPtr(m.SMTPPassword),
-		SMTPTLSMode:         m.SMTPTLSMode.ValueString(),
-		Templates:           templates,
-		SMSProvider:         m.SMSProvider.ValueString(),
-		SMSFromNumber:       m.SMSFromNumber.ValueString(),
-		SMSTwilioAccountSID: m.SMSTwilioAccountSID.ValueString(),
-		SMSTwilioAuthToken:  stringPtr(m.SMSTwilioAuthToken),
-		SMSWebhookURL:       m.SMSWebhookURL.ValueString(),
-		SMSWebhookSecret:    stringPtr(m.SMSWebhookSecret),
+	if !m.FromAddress.IsNull() && !m.FromAddress.IsUnknown() {
+		in.FromAddress = m.FromAddress.ValueString()
 	}
+	if !m.FromName.IsNull() && !m.FromName.IsUnknown() {
+		in.FromName = m.FromName.ValueString()
+	}
+	if !m.SMTPHost.IsNull() && !m.SMTPHost.IsUnknown() {
+		in.SMTPHost = m.SMTPHost.ValueString()
+	}
+	if !m.SMTPPort.IsNull() && !m.SMTPPort.IsUnknown() {
+		in.SMTPPort = int(m.SMTPPort.ValueInt64())
+	}
+	if !m.SMTPUsername.IsNull() && !m.SMTPUsername.IsUnknown() {
+		in.SMTPUsername = m.SMTPUsername.ValueString()
+	}
+	if !m.SMTPPassword.IsNull() && !m.SMTPPassword.IsUnknown() {
+		in.SMTPPassword = stringPtr(m.SMTPPassword)
+	}
+	if !m.SMTPTLSMode.IsNull() && !m.SMTPTLSMode.IsUnknown() {
+		in.SMTPTLSMode = m.SMTPTLSMode.ValueString()
+	}
+	if !m.Templates.IsNull() && !m.Templates.IsUnknown() {
+		rawTemplates := make(map[string]emailTemplateModel)
+		diags.Append(m.Templates.ElementsAs(ctx, &rawTemplates, false)...)
+		templates := make(map[string]client.EmailTemplate, len(rawTemplates))
+		for k, v := range rawTemplates {
+			templates[k] = client.EmailTemplate{
+				Subject: v.Subject.ValueString(),
+				Body:    v.Body.ValueString(),
+			}
+		}
+		in.Templates = templates
+	}
+	if !m.SMSProvider.IsNull() && !m.SMSProvider.IsUnknown() {
+		in.SMSProvider = m.SMSProvider.ValueString()
+	}
+	if !m.SMSFromNumber.IsNull() && !m.SMSFromNumber.IsUnknown() {
+		in.SMSFromNumber = m.SMSFromNumber.ValueString()
+	}
+	if !m.SMSTwilioAccountSID.IsNull() && !m.SMSTwilioAccountSID.IsUnknown() {
+		in.SMSTwilioAccountSID = m.SMSTwilioAccountSID.ValueString()
+	}
+	if !m.SMSTwilioAuthToken.IsNull() && !m.SMSTwilioAuthToken.IsUnknown() {
+		in.SMSTwilioAuthToken = stringPtr(m.SMSTwilioAuthToken)
+	}
+	if !m.SMSWebhookURL.IsNull() && !m.SMSWebhookURL.IsUnknown() {
+		in.SMSWebhookURL = m.SMSWebhookURL.ValueString()
+	}
+	if !m.SMSWebhookSecret.IsNull() && !m.SMSWebhookSecret.IsUnknown() {
+		in.SMSWebhookSecret = stringPtr(m.SMSWebhookSecret)
+	}
+	return in
 }
 
 func applyNotificationSettingsToModel(out *client.NotificationSettings, m *notificationSettingsModel) {
@@ -253,12 +330,25 @@ func applyNotificationSettingsToModel(out *client.NotificationSettings, m *notif
 }
 
 func (r *NotificationSettingsResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
-	var plan notificationSettingsModel
+	var plan, cfg notificationSettingsModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	in := buildNotificationSettingsInput(ctx, plan, &resp.Diagnostics)
+	resp.Diagnostics.AddWarning(
+		"Klock notification settings are a tenant singleton",
+		"Creating klock_notification_settings updates the existing tenant notification settings in place.",
+	)
+	plan.SMTPPassword = cfg.SMTPPassword
+	plan.SMSTwilioAuthToken = cfg.SMSTwilioAuthToken
+	plan.SMSWebhookSecret = cfg.SMSWebhookSecret
+	current, err := r.client.GetNotificationSettings(ctx)
+	if err != nil {
+		resp.Diagnostics.AddError("Error reading Klock notification settings", err.Error())
+		return
+	}
+	in := buildNotificationSettingsInput(ctx, current, plan, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -287,16 +377,80 @@ func (r *NotificationSettingsResource) Read(ctx context.Context, req resource.Re
 		return
 	}
 	applyNotificationSettingsToModel(out, &state)
+	if state.SMTPPasswordVersion.IsNull() || state.SMTPPasswordVersion.IsUnknown() {
+		state.SMTPPasswordVersion = types.Int64Value(1)
+	}
+	if state.SMSTwilioAuthTokenVersion.IsNull() || state.SMSTwilioAuthTokenVersion.IsUnknown() {
+		state.SMSTwilioAuthTokenVersion = types.Int64Value(1)
+	}
+	if state.SMSWebhookSecretVersion.IsNull() || state.SMSWebhookSecretVersion.IsUnknown() {
+		state.SMSWebhookSecretVersion = types.Int64Value(1)
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
 func (r *NotificationSettingsResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var plan notificationSettingsModel
+	var plan, state, cfg notificationSettingsModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	in := buildNotificationSettingsInput(ctx, plan, &resp.Diagnostics)
+	smtpVersionChanged := !plan.SMTPPasswordVersion.Equal(state.SMTPPasswordVersion)
+	if smtpVersionChanged && cfg.SMTPPassword.IsNull() {
+		resp.Diagnostics.AddAttributeError(
+			path.Root("smtp_password"),
+			"Missing smtp_password for version change",
+			"smtp_password_version changed, but smtp_password is not set in configuration. Set smtp_password to update the SMTP password.",
+		)
+	}
+	twilioVersionChanged := !plan.SMSTwilioAuthTokenVersion.Equal(state.SMSTwilioAuthTokenVersion)
+	if twilioVersionChanged && cfg.SMSTwilioAuthToken.IsNull() {
+		resp.Diagnostics.AddAttributeError(
+			path.Root("sms_twilio_auth_token"),
+			"Missing sms_twilio_auth_token for version change",
+			"sms_twilio_auth_token_version changed, but sms_twilio_auth_token is not set in configuration. Set sms_twilio_auth_token to update the Twilio auth token.",
+		)
+	}
+	smsWebhookVersionChanged := !plan.SMSWebhookSecretVersion.Equal(state.SMSWebhookSecretVersion)
+	if smsWebhookVersionChanged && cfg.SMSWebhookSecret.IsNull() {
+		resp.Diagnostics.AddAttributeError(
+			path.Root("sms_webhook_secret"),
+			"Missing sms_webhook_secret for version change",
+			"sms_webhook_secret_version changed, but sms_webhook_secret is not set in configuration. Set sms_webhook_secret to update the SMS webhook secret.",
+		)
+	}
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	smtpHostChanged := !plan.SMTPHost.Equal(state.SMTPHost) && plan.SMTPHost.ValueString() != ""
+	if smtpVersionChanged || (smtpHostChanged && !cfg.SMTPPassword.IsNull() && !cfg.SMTPPassword.IsUnknown()) {
+		plan.SMTPPassword = cfg.SMTPPassword
+	} else {
+		plan.SMTPPassword = types.StringNull()
+	}
+	twilioTargetChanged := (!plan.SMSProvider.Equal(state.SMSProvider) || !plan.SMSTwilioAccountSID.Equal(state.SMSTwilioAccountSID)) &&
+		plan.SMSProvider.ValueString() == "twilio"
+	if twilioVersionChanged || (twilioTargetChanged && !cfg.SMSTwilioAuthToken.IsNull() && !cfg.SMSTwilioAuthToken.IsUnknown()) {
+		plan.SMSTwilioAuthToken = cfg.SMSTwilioAuthToken
+	} else {
+		plan.SMSTwilioAuthToken = types.StringNull()
+	}
+	smsWebhookChanged := (!plan.SMSWebhookURL.Equal(state.SMSWebhookURL) || !plan.SMSProvider.Equal(state.SMSProvider)) &&
+		plan.SMSWebhookURL.ValueString() != ""
+	if smsWebhookVersionChanged || (smsWebhookChanged && !cfg.SMSWebhookSecret.IsNull() && !cfg.SMSWebhookSecret.IsUnknown()) {
+		plan.SMSWebhookSecret = cfg.SMSWebhookSecret
+	} else {
+		plan.SMSWebhookSecret = types.StringNull()
+	}
+	current, err := r.client.GetNotificationSettings(ctx)
+	if err != nil {
+		resp.Diagnostics.AddError("Error reading Klock notification settings", err.Error())
+		return
+	}
+	in := buildNotificationSettingsInput(ctx, current, plan, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -309,7 +463,11 @@ func (r *NotificationSettingsResource) Update(ctx context.Context, req resource.
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
-func (r *NotificationSettingsResource) Delete(_ context.Context, _ resource.DeleteRequest, _ *resource.DeleteResponse) {
+func (r *NotificationSettingsResource) Delete(_ context.Context, _ resource.DeleteRequest, resp *resource.DeleteResponse) {
+	resp.Diagnostics.AddWarning(
+		"Klock retains tenant notification settings",
+		"Klock does not expose a notification settings delete endpoint; removing klock_notification_settings from Terraform state leaves the tenant settings unchanged.",
+	)
 }
 
 func (r *NotificationSettingsResource) ImportState(ctx context.Context, _ resource.ImportStateRequest, resp *resource.ImportStateResponse) {

@@ -4,17 +4,17 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64default"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listdefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/klock-id/terraform-provider-klock/internal/client"
@@ -40,6 +40,7 @@ type securityPolicyModel struct {
 	BotProvider                   types.String `tfsdk:"bot_provider"`
 	SiteKey                       types.String `tfsdk:"site_key"`
 	BotSecret                     types.String `tfsdk:"bot_secret"`
+	BotSecretVersion              types.Int64  `tfsdk:"bot_secret_version"`
 	AutoLinkVerifiedEmails        types.Bool   `tfsdk:"auto_link_verified_emails"`
 	MFAPolicy                     types.String `tfsdk:"mfa_policy"`
 	SMSOtpEnabled                 types.Bool   `tfsdk:"sms_otp_enabled"`
@@ -50,6 +51,7 @@ type securityPolicyModel struct {
 	CredentialIPRateWindowSeconds types.Int64  `tfsdk:"credential_ip_rate_window_seconds"`
 	PreTokenWebhookURL            types.String `tfsdk:"pre_token_webhook_url"`
 	PreTokenWebhookSecret         types.String `tfsdk:"pre_token_webhook_secret"`
+	PreTokenWebhookSecretVersion  types.Int64  `tfsdk:"pre_token_webhook_secret_version"`
 	PreTokenWebhookFailOpen       types.Bool   `tfsdk:"pre_token_webhook_fail_open"`
 }
 
@@ -72,93 +74,116 @@ func (r *SecurityPolicyResource) Schema(_ context.Context, _ resource.SchemaRequ
 				},
 			},
 			"block_breached_passwords": schema.BoolAttribute{
-				Optional: true,
-				Computed: true,
-				Default:  booldefault.StaticBool(false),
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
 			"max_concurrent_sessions": schema.Int64Attribute{
-				Optional: true,
-				Computed: true,
-				Default:  int64default.StaticInt64(0),
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
 			},
 			"self_signup": schema.BoolAttribute{
-				Optional: true,
-				Computed: true,
-				Default:  booldefault.StaticBool(true),
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
 			"allowed_origins": schema.ListAttribute{
-				Optional:    true,
-				Computed:    true,
-				ElementType: types.StringType,
-				Default:     listdefault.StaticValue(types.ListValueMust(types.StringType, []attr.Value{})),
+				Optional:      true,
+				Computed:      true,
+				ElementType:   types.StringType,
+				PlanModifiers: []planmodifier.List{listplanmodifier.UseStateForUnknown()},
 			},
 			"bot_provider": schema.StringAttribute{
-				Optional: true,
-				Computed: true,
-				Default:  stringdefault.StaticString(""),
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"site_key": schema.StringAttribute{
-				Optional: true,
-				Computed: true,
-				Default:  stringdefault.StaticString(""),
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"bot_secret": schema.StringAttribute{
-				Optional:  true,
-				Sensitive: true,
+				Optional:    true,
+				Sensitive:   true,
+				WriteOnly:   true,
+				Description: "Bot protection secret (write-only; never stored in Terraform state).",
+			},
+			"bot_secret_version": schema.Int64Attribute{
+				Optional:    true,
+				Computed:    true,
+				Default:     int64default.StaticInt64(1),
+				Description: "Increment to update the write-only bot_secret.",
 			},
 			"auto_link_verified_emails": schema.BoolAttribute{
-				Optional: true,
-				Computed: true,
-				Default:  booldefault.StaticBool(false),
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
 			"mfa_policy": schema.StringAttribute{
-				Optional: true,
-				Computed: true,
-				Default:  stringdefault.StaticString("optional"),
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				Validators: []validator.String{
+					validateOneOfString("mfa_policy", "optional", "required_all", "required_non_sso"),
+				},
 			},
 			"sms_otp_enabled": schema.BoolAttribute{
-				Optional: true,
-				Computed: true,
-				Default:  booldefault.StaticBool(false),
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
 			"failed_login_limit": schema.Int64Attribute{
-				Optional: true,
-				Computed: true,
-				Default:  int64default.StaticInt64(0),
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
 			},
 			"failed_login_window_seconds": schema.Int64Attribute{
-				Optional: true,
-				Computed: true,
-				Default:  int64default.StaticInt64(0),
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
 			},
 			"lockout_seconds": schema.Int64Attribute{
-				Optional: true,
-				Computed: true,
-				Default:  int64default.StaticInt64(0),
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
 			},
 			"credential_ip_rate_limit": schema.Int64Attribute{
-				Optional: true,
-				Computed: true,
-				Default:  int64default.StaticInt64(0),
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
 			},
 			"credential_ip_rate_window_seconds": schema.Int64Attribute{
-				Optional: true,
-				Computed: true,
-				Default:  int64default.StaticInt64(0),
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
 			},
 			"pre_token_webhook_url": schema.StringAttribute{
-				Optional: true,
-				Computed: true,
-				Default:  stringdefault.StaticString(""),
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				Description:   "HTTPS pre-token webhook URL (or \"\" to clear). Changing this value requires recent strong authentication (step-up); API-key-only credentials receive 403 step_up_required unless the server is configured with a step-up bridge.",
+				Validators: []validator.String{
+					validateOptionalHTTPSURLString("pre_token_webhook_url"),
+				},
 			},
 			"pre_token_webhook_secret": schema.StringAttribute{
-				Optional:  true,
-				Sensitive: true,
+				Optional:    true,
+				Sensitive:   true,
+				WriteOnly:   true,
+				Description: "Pre-token webhook HMAC secret (write-only; never stored in Terraform state). Changing it requires recent strong authentication (step-up).",
+			},
+			"pre_token_webhook_secret_version": schema.Int64Attribute{
+				Optional:    true,
+				Computed:    true,
+				Default:     int64default.StaticInt64(1),
+				Description: "Increment to update the write-only pre_token_webhook_secret.",
 			},
 			"pre_token_webhook_fail_open": schema.BoolAttribute{
-				Optional: true,
-				Computed: true,
-				Default:  booldefault.StaticBool(false),
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
 		},
 	}
@@ -176,31 +201,73 @@ func (r *SecurityPolicyResource) Configure(_ context.Context, req resource.Confi
 	r.client = c
 }
 
-func buildSecurityPolicyInput(ctx context.Context, m securityPolicyModel, diags *diag.Diagnostics) client.SecurityPolicy {
-	origins := stringSliceFromList(ctx, m.AllowedOrigins, diags)
-	if origins == nil {
-		origins = []string{}
+func buildSecurityPolicyInput(ctx context.Context, current *client.SecurityPolicy, m securityPolicyModel, diags *diag.Diagnostics) client.SecurityPolicy {
+	out := client.SecurityPolicy{}
+	if current != nil {
+		out = *current
 	}
-	return client.SecurityPolicy{
-		BlockBreachedPasswords:        m.BlockBreachedPasswords.ValueBool(),
-		MaxConcurrentSessions:         int(m.MaxConcurrentSessions.ValueInt64()),
-		SelfSignup:                    m.SelfSignup.ValueBool(),
-		AllowedOrigins:                origins,
-		BotProvider:                   m.BotProvider.ValueString(),
-		SiteKey:                       m.SiteKey.ValueString(),
-		BotSecret:                     stringPtr(m.BotSecret),
-		AutoLinkVerifiedEmails:        boolPtr(m.AutoLinkVerifiedEmails),
-		MFAPolicy:                     stringPtr(m.MFAPolicy),
-		SMSOtpEnabled:                 boolPtr(m.SMSOtpEnabled),
-		FailedLoginLimit:              intPtr(m.FailedLoginLimit),
-		FailedLoginWindowSeconds:      intPtr(m.FailedLoginWindowSeconds),
-		LockoutSeconds:                intPtr(m.LockoutSeconds),
-		CredentialIPRateLimit:         intPtr(m.CredentialIPRateLimit),
-		CredentialIPRateWindowSeconds: intPtr(m.CredentialIPRateWindowSeconds),
-		PreTokenWebhookURL:            stringPtr(m.PreTokenWebhookURL),
-		PreTokenWebhookSecret:         stringPtr(m.PreTokenWebhookSecret),
-		PreTokenWebhookFailOpen:       boolPtr(m.PreTokenWebhookFailOpen),
+	if out.AllowedOrigins == nil {
+		out.AllowedOrigins = []string{}
 	}
+	if !m.BlockBreachedPasswords.IsNull() && !m.BlockBreachedPasswords.IsUnknown() {
+		out.BlockBreachedPasswords = m.BlockBreachedPasswords.ValueBool()
+	}
+	if !m.MaxConcurrentSessions.IsNull() && !m.MaxConcurrentSessions.IsUnknown() {
+		out.MaxConcurrentSessions = int(m.MaxConcurrentSessions.ValueInt64())
+	}
+	if !m.SelfSignup.IsNull() && !m.SelfSignup.IsUnknown() {
+		out.SelfSignup = m.SelfSignup.ValueBool()
+	}
+	if !m.AllowedOrigins.IsNull() && !m.AllowedOrigins.IsUnknown() {
+		origins := stringSliceFromList(ctx, m.AllowedOrigins, diags)
+		if origins == nil {
+			origins = []string{}
+		}
+		out.AllowedOrigins = origins
+	}
+	if !m.BotProvider.IsNull() && !m.BotProvider.IsUnknown() {
+		out.BotProvider = m.BotProvider.ValueString()
+	}
+	if !m.SiteKey.IsNull() && !m.SiteKey.IsUnknown() {
+		out.SiteKey = m.SiteKey.ValueString()
+	}
+	if !m.BotSecret.IsNull() && !m.BotSecret.IsUnknown() {
+		out.BotSecret = stringPtr(m.BotSecret)
+	}
+	if !m.AutoLinkVerifiedEmails.IsNull() && !m.AutoLinkVerifiedEmails.IsUnknown() {
+		out.AutoLinkVerifiedEmails = boolPtr(m.AutoLinkVerifiedEmails)
+	}
+	if !m.MFAPolicy.IsNull() && !m.MFAPolicy.IsUnknown() {
+		out.MFAPolicy = stringPtr(m.MFAPolicy)
+	}
+	if !m.SMSOtpEnabled.IsNull() && !m.SMSOtpEnabled.IsUnknown() {
+		out.SMSOtpEnabled = boolPtr(m.SMSOtpEnabled)
+	}
+	if !m.FailedLoginLimit.IsNull() && !m.FailedLoginLimit.IsUnknown() {
+		out.FailedLoginLimit = intPtr(m.FailedLoginLimit)
+	}
+	if !m.FailedLoginWindowSeconds.IsNull() && !m.FailedLoginWindowSeconds.IsUnknown() {
+		out.FailedLoginWindowSeconds = intPtr(m.FailedLoginWindowSeconds)
+	}
+	if !m.LockoutSeconds.IsNull() && !m.LockoutSeconds.IsUnknown() {
+		out.LockoutSeconds = intPtr(m.LockoutSeconds)
+	}
+	if !m.CredentialIPRateLimit.IsNull() && !m.CredentialIPRateLimit.IsUnknown() {
+		out.CredentialIPRateLimit = intPtr(m.CredentialIPRateLimit)
+	}
+	if !m.CredentialIPRateWindowSeconds.IsNull() && !m.CredentialIPRateWindowSeconds.IsUnknown() {
+		out.CredentialIPRateWindowSeconds = intPtr(m.CredentialIPRateWindowSeconds)
+	}
+	if !m.PreTokenWebhookURL.IsNull() && !m.PreTokenWebhookURL.IsUnknown() {
+		out.PreTokenWebhookURL = stringPtr(m.PreTokenWebhookURL)
+	}
+	if !m.PreTokenWebhookSecret.IsNull() && !m.PreTokenWebhookSecret.IsUnknown() {
+		out.PreTokenWebhookSecret = stringPtr(m.PreTokenWebhookSecret)
+	}
+	if !m.PreTokenWebhookFailOpen.IsNull() && !m.PreTokenWebhookFailOpen.IsUnknown() {
+		out.PreTokenWebhookFailOpen = boolPtr(m.PreTokenWebhookFailOpen)
+	}
+	return out
 }
 
 func applySecurityPolicyToModel(out *client.SecurityPolicy, m *securityPolicyModel) {
@@ -238,18 +305,30 @@ func applySecurityPolicyToModel(out *client.SecurityPolicy, m *securityPolicyMod
 }
 
 func (r *SecurityPolicyResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
-	var plan securityPolicyModel
+	var plan, cfg securityPolicyModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	in := buildSecurityPolicyInput(ctx, plan, &resp.Diagnostics)
+	resp.Diagnostics.AddWarning(
+		"Klock security policy is a tenant singleton",
+		"Creating klock_security_policy updates the existing tenant security policy in place.",
+	)
+	plan.BotSecret = cfg.BotSecret
+	plan.PreTokenWebhookSecret = cfg.PreTokenWebhookSecret
+	current, err := r.client.GetSecurityPolicy(ctx)
+	if err != nil {
+		resp.Diagnostics.AddError("Error reading Klock security policy", err.Error())
+		return
+	}
+	in := buildSecurityPolicyInput(ctx, current, plan, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	out, err := r.client.UpdateSecurityPolicy(ctx, in)
 	if err != nil {
-		resp.Diagnostics.AddError("Error configuring Klock security policy", err.Error())
+		resp.Diagnostics.AddError("Error configuring Klock security policy", stepUpHint(err))
 		return
 	}
 	applySecurityPolicyToModel(out, &plan)
@@ -272,29 +351,80 @@ func (r *SecurityPolicyResource) Read(ctx context.Context, req resource.ReadRequ
 		return
 	}
 	applySecurityPolicyToModel(out, &state)
+	if state.BotSecretVersion.IsNull() || state.BotSecretVersion.IsUnknown() {
+		state.BotSecretVersion = types.Int64Value(1)
+	}
+	if state.PreTokenWebhookSecretVersion.IsNull() || state.PreTokenWebhookSecretVersion.IsUnknown() {
+		state.PreTokenWebhookSecretVersion = types.Int64Value(1)
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
 func (r *SecurityPolicyResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var plan securityPolicyModel
+	var plan, state, cfg securityPolicyModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	in := buildSecurityPolicyInput(ctx, plan, &resp.Diagnostics)
+	botVersionChanged := !plan.BotSecretVersion.Equal(state.BotSecretVersion)
+	if botVersionChanged && cfg.BotSecret.IsNull() {
+		resp.Diagnostics.AddAttributeError(
+			path.Root("bot_secret"),
+			"Missing bot_secret for version change",
+			"bot_secret_version changed, but bot_secret is not set in configuration. Set bot_secret to update the bot protection secret.",
+		)
+	}
+	webhookVersionChanged := !plan.PreTokenWebhookSecretVersion.Equal(state.PreTokenWebhookSecretVersion)
+	if webhookVersionChanged && cfg.PreTokenWebhookSecret.IsNull() {
+		resp.Diagnostics.AddAttributeError(
+			path.Root("pre_token_webhook_secret"),
+			"Missing pre_token_webhook_secret for version change",
+			"pre_token_webhook_secret_version changed, but pre_token_webhook_secret is not set in configuration. Set pre_token_webhook_secret to update the pre-token webhook secret.",
+		)
+	}
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	botTargetChanged := (!plan.BotProvider.Equal(state.BotProvider) || !plan.SiteKey.Equal(state.SiteKey)) &&
+		plan.BotProvider.ValueString() != ""
+	if botVersionChanged || (botTargetChanged && !cfg.BotSecret.IsNull() && !cfg.BotSecret.IsUnknown()) {
+		plan.BotSecret = cfg.BotSecret
+	} else {
+		plan.BotSecret = types.StringNull()
+	}
+	webhookURLChanged := !plan.PreTokenWebhookURL.Equal(state.PreTokenWebhookURL) &&
+		plan.PreTokenWebhookURL.ValueString() != ""
+	if webhookVersionChanged || (webhookURLChanged && !cfg.PreTokenWebhookSecret.IsNull() && !cfg.PreTokenWebhookSecret.IsUnknown()) {
+		plan.PreTokenWebhookSecret = cfg.PreTokenWebhookSecret
+	} else {
+		plan.PreTokenWebhookSecret = types.StringNull()
+	}
+	current, err := r.client.GetSecurityPolicy(ctx)
+	if err != nil {
+		resp.Diagnostics.AddError("Error reading Klock security policy", err.Error())
+		return
+	}
+	in := buildSecurityPolicyInput(ctx, current, plan, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	out, err := r.client.UpdateSecurityPolicy(ctx, in)
 	if err != nil {
-		resp.Diagnostics.AddError("Error updating Klock security policy", err.Error())
+		resp.Diagnostics.AddError("Error updating Klock security policy", stepUpHint(err))
 		return
 	}
 	applySecurityPolicyToModel(out, &plan)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
-func (r *SecurityPolicyResource) Delete(_ context.Context, _ resource.DeleteRequest, _ *resource.DeleteResponse) {
+func (r *SecurityPolicyResource) Delete(_ context.Context, _ resource.DeleteRequest, resp *resource.DeleteResponse) {
+	resp.Diagnostics.AddWarning(
+		"Klock retains tenant security policy",
+		"Klock does not expose a security policy delete endpoint; removing klock_security_policy from Terraform state leaves the tenant policy unchanged.",
+	)
 }
 
 func (r *SecurityPolicyResource) ImportState(ctx context.Context, _ resource.ImportStateRequest, resp *resource.ImportStateResponse) {
