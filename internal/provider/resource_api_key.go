@@ -3,7 +3,6 @@ package provider
 import (
 	"context"
 	"fmt"
-	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -11,6 +10,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/klock-id/terraform-provider-klock/internal/client"
@@ -57,6 +57,9 @@ func (r *APIKeyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
 				},
+				Validators: []validator.String{
+					validateNonEmptyString("name"),
+				},
 			},
 			"scopes": schema.SetAttribute{
 				Required:    true,
@@ -72,13 +75,22 @@ func (r *APIKeyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 					stringplanmodifier.RequiresReplace(),
 				},
 				Description: "Optional RFC3339 expiration timestamp.",
+				Validators: []validator.String{
+					validateRFC3339String(),
+				},
 			},
 			"prefix": schema.StringAttribute{
 				Computed: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
 			},
 			"secret": schema.StringAttribute{
-				Computed:    true,
-				Sensitive:   true,
+				Computed:  true,
+				Sensitive: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
 				Description: "Plaintext API key returned once on creation.",
 			},
 		},
@@ -102,11 +114,7 @@ func applyAPIKeyToModel(k *client.AdminAPIKey, m *apiKeyModel) {
 	m.Name = types.StringValue(k.Name)
 	m.Scopes = setFromStringSlice(k.Scopes)
 	m.Prefix = types.StringValue(k.Prefix)
-	if k.ExpiresAt != nil {
-		m.ExpiresAt = types.StringValue(k.ExpiresAt.UTC().Format(time.RFC3339))
-	} else {
-		m.ExpiresAt = types.StringNull()
-	}
+	m.ExpiresAt = reconcileTimestamp(m.ExpiresAt, k.ExpiresAt)
 }
 
 func (r *APIKeyResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -119,10 +127,11 @@ func (r *APIKeyResource) Create(ctx context.Context, req resource.CreateRequest,
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	expiresAt := normalizeRFC3339UTC(plan.ExpiresAt)
 	out, secret, err := r.client.CreateAPIKey(ctx, client.CreateAPIKeyInput{
 		Name:      plan.Name.ValueString(),
 		Scopes:    scopes,
-		ExpiresAt: stringPtr(plan.ExpiresAt),
+		ExpiresAt: stringPtr(expiresAt),
 	})
 	if err != nil {
 		resp.Diagnostics.AddError("Error creating Klock API key", err.Error())
@@ -152,7 +161,15 @@ func (r *APIKeyResource) Read(ctx context.Context, req resource.ReadRequest, res
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
-func (r *APIKeyResource) Update(_ context.Context, _ resource.UpdateRequest, _ *resource.UpdateResponse) {
+func (r *APIKeyResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var state apiKeyModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	// All configurable attributes are RequiresReplace; this is a defensive
+	// no-op preserving prior state (including prefix and secret) if Update is invoked.
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
 func (r *APIKeyResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -167,5 +184,9 @@ func (r *APIKeyResource) Delete(ctx context.Context, req resource.DeleteRequest,
 }
 
 func (r *APIKeyResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if err := validateImportID("api key id", req.ID); err != nil {
+		resp.Diagnostics.AddError("Invalid Import ID", err.Error())
+		return
+	}
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
 }

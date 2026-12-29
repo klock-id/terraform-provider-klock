@@ -10,6 +10,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/klock-id/terraform-provider-klock/internal/client"
@@ -52,6 +53,9 @@ func (r *RoleResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 			"name": schema.StringAttribute{
 				Required:    true,
 				Description: "Display name of the role.",
+				Validators: []validator.String{
+					validateNonEmptyString("name"),
+				},
 			},
 			"description": schema.StringAttribute{
 				Optional:    true,
@@ -121,6 +125,7 @@ func (r *RoleResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 		resp.Diagnostics.AddError("Error reading Klock role", err.Error())
 		return
 	}
+	state.ID = types.StringValue(out.ID)
 	state.Name = types.StringValue(out.Name)
 	state.Description = types.StringValue(out.Description)
 	state.Permissions = setFromStringSlice(out.Permissions)
@@ -166,5 +171,9 @@ func (r *RoleResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 }
 
 func (r *RoleResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if err := validateImportID("role id", req.ID); err != nil {
+		resp.Diagnostics.AddError("Invalid Import ID", err.Error())
+		return
+	}
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
 }

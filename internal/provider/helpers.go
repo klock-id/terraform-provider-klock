@@ -2,11 +2,24 @@ package provider
 
 import (
 	"context"
+	"errors"
+	"math"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/klock-id/terraform-provider-klock/internal/client"
 )
+
+func stepUpHint(err error) string {
+	var apiErr *client.APIError
+	if errors.As(err, &apiErr) && apiErr.Code == "step_up_required" {
+		return err.Error() + " — this change requires recent strong authentication (step-up). API-key-only credentials cannot satisfy step-up unless the server is configured with a step-up bridge."
+	}
+	return err.Error()
+}
 
 func stringSliceFromList(ctx context.Context, list types.List, diags *diag.Diagnostics) []string {
 	if list.IsNull() || list.IsUnknown() {
@@ -88,7 +101,11 @@ func intPtr(v types.Int64) *int {
 	if v.IsNull() || v.IsUnknown() {
 		return nil
 	}
-	i := int(v.ValueInt64())
+	n := v.ValueInt64()
+	if n > math.MaxInt || n < math.MinInt {
+		return nil
+	}
+	i := int(n)
 	return &i
 }
 
@@ -116,4 +133,27 @@ func mapFromBoolMap(vals map[string]bool) types.Map {
 		elems[k] = types.BoolValue(v)
 	}
 	return types.MapValueMust(types.BoolType, elems)
+}
+
+func reconcileTimestamp(existing types.String, serverTime *time.Time) types.String {
+	if serverTime == nil {
+		return types.StringNull()
+	}
+	if !existing.IsNull() && !existing.IsUnknown() {
+		if parsed, err := time.Parse(time.RFC3339, existing.ValueString()); err == nil && parsed.Equal(*serverTime) {
+			return existing
+		}
+	}
+	return types.StringValue(serverTime.UTC().Format(time.RFC3339))
+}
+
+func normalizeRFC3339UTC(v types.String) types.String {
+	if v.IsNull() || v.IsUnknown() {
+		return v
+	}
+	parsed, err := time.Parse(time.RFC3339, v.ValueString())
+	if err != nil {
+		return v
+	}
+	return types.StringValue(parsed.UTC().Format(time.RFC3339))
 }

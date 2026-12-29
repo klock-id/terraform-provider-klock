@@ -9,6 +9,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/provider/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/klock-id/terraform-provider-klock/internal/client"
@@ -45,11 +46,17 @@ func (p *KlockProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp
 			"endpoint": schema.StringAttribute{
 				Optional:    true,
 				Description: "Base URL of the Klock tenant or OSS instance (e.g. https://auth.klock.id/t/<tenant-id>). Defaults to KLOCK_ENDPOINT.",
+				Validators: []validator.String{
+					validateEndpointString(),
+				},
 			},
 			"api_key": schema.StringAttribute{
 				Optional:    true,
 				Sensitive:   true,
 				Description: "Tenant Admin API key (klk_api_*) with klock.admin scope. Defaults to KLOCK_API_KEY.",
+				Validators: []validator.String{
+					validateNonEmptyString("api_key"),
+				},
 			},
 		},
 	}

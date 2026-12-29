@@ -10,6 +10,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/klock-id/terraform-provider-klock/internal/client"
@@ -55,15 +56,24 @@ func (r *OrganizationMemberResource) Schema(_ context.Context, _ resource.Schema
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
 				},
+				Validators: []validator.String{
+					validateUUIDString("organization_id"),
+				},
 			},
 			"user_id": schema.StringAttribute{
 				Required: true,
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
 				},
+				Validators: []validator.String{
+					validateUUIDString("user_id"),
+				},
 			},
 			"role_id": schema.StringAttribute{
 				Required: true,
+				Validators: []validator.String{
+					validateUUIDString("role_id"),
+				},
 			},
 			"source": schema.StringAttribute{
 				Computed: true,
@@ -170,14 +180,50 @@ func (r *OrganizationMemberResource) Delete(ctx context.Context, req resource.De
 	}
 	if err := r.client.RemoveOrganizationMember(ctx, state.ID.ValueString()); err != nil {
 		resp.Diagnostics.AddError("Error removing organization member", err.Error())
+		return
+	}
+	// The API only removes manual memberships. Verify the member is actually
+	// gone so group-managed memberships are not silently treated as deleted.
+	orgID := state.OrganizationID.ValueString()
+	userID := state.UserID.ValueString()
+	if orgID != "" && userID != "" {
+		if _, err := r.client.GetOrganizationMember(ctx, orgID, userID); err == nil {
+			resp.Diagnostics.AddError(
+				"Organization membership is not removable",
+				"This membership is managed by a SCIM group or directory sync and cannot be removed by klock_organization_member. Remove the group assignment instead.",
+			)
+		} else if !client.IsNotFound(err) {
+			resp.Diagnostics.AddError("Error verifying organization member removal", err.Error())
+		}
 	}
 }
 
 func (r *OrganizationMemberResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	if orgID, userID, ok := strings.Cut(req.ID, "/"); ok && orgID != "" && userID != "" {
+	if orgID, userID, ok := strings.Cut(req.ID, "/"); ok {
+		if err := validateImportID("organization id", orgID); err != nil {
+			resp.Diagnostics.AddError("Invalid Import ID", err.Error())
+			return
+		}
+		if err := validateImportID("user id", userID); err != nil {
+			resp.Diagnostics.AddError("Invalid Import ID", err.Error())
+			return
+		}
 		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("organization_id"), orgID)...)
 		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("user_id"), userID)...)
 		return
 	}
-	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+	if err := validateImportID("member id", req.ID); err != nil {
+		resp.Diagnostics.AddError("Invalid Import ID", err.Error())
+		return
+	}
+	// Import by member UUID: resolve the owning organization directly instead
+	// of scanning every organization during Read.
+	orgID, member, err := r.client.GetOrganizationMemberByID(ctx, req.ID)
+	if err != nil {
+		resp.Diagnostics.AddError("Error importing organization member", err.Error())
+		return
+	}
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), member.ID)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("organization_id"), orgID)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("user_id"), member.UserID)...)
 }

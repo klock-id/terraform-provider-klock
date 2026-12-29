@@ -11,6 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/klock-id/terraform-provider-klock/internal/client"
@@ -56,17 +57,26 @@ func (r *WebhookResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 			"url": schema.StringAttribute{
 				Required:    true,
 				Description: "HTTPS endpoint URL receiving signed webhook payloads.",
+				Validators: []validator.String{
+					validateHTTPSURLString("url"),
+				},
 			},
 			"event_types": schema.ListAttribute{
 				Required:    true,
 				ElementType: types.StringType,
 				Description: "Event names to subscribe to, or [\"*\"] for all events.",
+				Validators: []validator.List{
+					validateStringListNonEmpty("event type"),
+				},
 			},
 			"status": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
 				Default:     stringdefault.StaticString("active"),
 				Description: "Webhook status: active or disabled.",
+				Validators: []validator.String{
+					validateOneOfString("status", "active", "disabled"),
+				},
 			},
 			"secret_version": schema.Int64Attribute{
 				Optional:    true,
@@ -155,6 +165,7 @@ func (r *WebhookResource) Read(ctx context.Context, req resource.ReadRequest, re
 		resp.Diagnostics.AddError("Error reading Klock webhook", err.Error())
 		return
 	}
+	state.ID = types.StringValue(out.ID)
 	state.URL = types.StringValue(out.URL)
 	state.EventTypes = listFromStringSlice(out.EventTypes)
 	state.Status = types.StringValue(out.Status)
@@ -188,6 +199,13 @@ func (r *WebhookResource) Update(ctx context.Context, req resource.UpdateRequest
 	if !plan.SecretVersion.Equal(state.SecretVersion) {
 		rotated, err := r.client.RotateWebhookSecret(ctx, state.ID.ValueString())
 		if err != nil {
+			// The update already succeeded; persist the refreshed state so the
+			// next plan does not repeat the update.
+			state.ID = types.StringValue(out.ID)
+			state.URL = types.StringValue(out.URL)
+			state.EventTypes = listFromStringSlice(out.EventTypes)
+			state.Status = types.StringValue(out.Status)
+			resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 			resp.Diagnostics.AddError("Error rotating Klock webhook secret", err.Error())
 			return
 		}
@@ -213,5 +231,9 @@ func (r *WebhookResource) Delete(ctx context.Context, req resource.DeleteRequest
 }
 
 func (r *WebhookResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if err := validateImportID("webhook id", req.ID); err != nil {
+		resp.Diagnostics.AddError("Invalid Import ID", err.Error())
+		return
+	}
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
 }

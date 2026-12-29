@@ -3,7 +3,6 @@ package provider
 import (
 	"context"
 	"fmt"
-	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -11,6 +10,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64default"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/klock-id/terraform-provider-klock/internal/client"
@@ -58,6 +58,9 @@ func (r *SCIMTokenResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
 				},
+				Validators: []validator.String{
+					validateNonEmptyString("name"),
+				},
 			},
 			"organization_id": schema.StringAttribute{
 				Optional: true,
@@ -65,6 +68,9 @@ func (r *SCIMTokenResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 					stringplanmodifier.RequiresReplace(),
 				},
 				Description: "Optional organization UUID to scope inbound SCIM provisioning.",
+				Validators: []validator.String{
+					validateUUIDString("organization_id"),
+				},
 			},
 			"role_id": schema.StringAttribute{
 				Optional: true,
@@ -72,6 +78,9 @@ func (r *SCIMTokenResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 					stringplanmodifier.RequiresReplace(),
 				},
 				Description: "Optional role UUID assigned to provisioned users (required when organization_id is set).",
+				Validators: []validator.String{
+					validateUUIDString("role_id"),
+				},
 			},
 			"expires_at": schema.StringAttribute{
 				Optional: true,
@@ -79,6 +88,9 @@ func (r *SCIMTokenResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 					stringplanmodifier.RequiresReplace(),
 				},
 				Description: "Optional RFC3339 expiration timestamp.",
+				Validators: []validator.String{
+					validateRFC3339String(),
+				},
 			},
 			"token_version": schema.Int64Attribute{
 				Optional:    true,
@@ -146,11 +158,7 @@ func applySCIMTokenToModel(tok client.ScimToken, m *scimTokenModel) {
 	} else {
 		m.RoleID = types.StringNull()
 	}
-	if tok.ExpiresAt != nil {
-		m.ExpiresAt = types.StringValue(tok.ExpiresAt.UTC().Format(time.RFC3339))
-	} else {
-		m.ExpiresAt = types.StringNull()
-	}
+	m.ExpiresAt = reconcileTimestamp(m.ExpiresAt, tok.ExpiresAt)
 }
 
 func (r *SCIMTokenResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -159,11 +167,12 @@ func (r *SCIMTokenResource) Create(ctx context.Context, req resource.CreateReque
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	expiresAt := normalizeRFC3339UTC(plan.ExpiresAt)
 	out, err := r.client.CreateScimToken(ctx, client.ScimTokenInput{
 		Name:           plan.Name.ValueString(),
 		OrganizationID: stringPtr(plan.OrganizationID),
 		RoleID:         stringPtr(plan.RoleID),
-		ExpiresAt:      stringPtr(plan.ExpiresAt),
+		ExpiresAt:      stringPtr(expiresAt),
 	})
 	if err != nil {
 		resp.Diagnostics.AddError("Error creating Klock SCIM token", err.Error())
@@ -206,6 +215,22 @@ func (r *SCIMTokenResource) Update(ctx context.Context, req resource.UpdateReque
 	if !plan.TokenVersion.Equal(state.TokenVersion) {
 		out, err := r.client.RotateScimToken(ctx, state.ID.ValueString())
 		if err != nil {
+			// Check whether the previous token is still active. RotateScimToken
+			// revokes the old token and mints a new UUID, so a not-found/revoked
+			// lookup means rotation may have committed server-side while the
+			// response (and new one-time secret) was lost.
+			if refreshed, getErr := r.client.GetScimToken(ctx, state.ID.ValueString()); getErr == nil {
+				applySCIMTokenToModel(*refreshed, &state)
+				resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+				resp.Diagnostics.AddError("Error rotating Klock SCIM token", err.Error())
+				return
+			} else if client.IsNotFound(getErr) {
+				resp.Diagnostics.AddError(
+					"Error rotating Klock SCIM token (previous token is no longer active)",
+					fmt.Sprintf("%s — the previous SCIM token (%s) is now revoked or missing. Rotation may have succeeded server-side with its new one-time secret lost in transit; inspect Klock SCIM tokens, revoke any orphaned replacement token, and re-apply to provision a fresh token.", err.Error(), state.ID.ValueString()),
+				)
+				return
+			}
 			resp.Diagnostics.AddError("Error rotating Klock SCIM token", err.Error())
 			return
 		}
@@ -231,5 +256,9 @@ func (r *SCIMTokenResource) Delete(ctx context.Context, req resource.DeleteReque
 }
 
 func (r *SCIMTokenResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if err := validateImportID("scim token id", req.ID); err != nil {
+		resp.Diagnostics.AddError("Invalid Import ID", err.Error())
+		return
+	}
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
 }

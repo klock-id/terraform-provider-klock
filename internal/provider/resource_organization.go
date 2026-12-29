@@ -9,6 +9,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/klock-id/terraform-provider-klock/internal/client"
@@ -52,6 +53,9 @@ func (r *OrganizationResource) Schema(_ context.Context, _ resource.SchemaReques
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
 				},
+				Validators: []validator.String{
+					validateNonEmptyString("name"),
+				},
 			},
 			"slug": schema.StringAttribute{
 				Required: true,
@@ -59,6 +63,9 @@ func (r *OrganizationResource) Schema(_ context.Context, _ resource.SchemaReques
 					stringplanmodifier.RequiresReplace(),
 				},
 				Description: "Lowercase organization slug (letters, numbers, single hyphens).",
+				Validators: []validator.String{
+					validateOrgSlugString(),
+				},
 			},
 		},
 	}
@@ -111,12 +118,21 @@ func (r *OrganizationResource) Read(ctx context.Context, req resource.ReadReques
 		resp.Diagnostics.AddError("Error reading Klock organization", err.Error())
 		return
 	}
+	state.ID = types.StringValue(out.ID)
 	state.Name = types.StringValue(out.Name)
 	state.Slug = types.StringValue(out.Slug)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
-func (r *OrganizationResource) Update(_ context.Context, _ resource.UpdateRequest, _ *resource.UpdateResponse) {
+func (r *OrganizationResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan organizationModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	// All configurable attributes are RequiresReplace; this is a defensive
+	// no-op that preserves the planned state if Terraform invokes Update.
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
 func (r *OrganizationResource) Delete(_ context.Context, _ resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -127,5 +143,9 @@ func (r *OrganizationResource) Delete(_ context.Context, _ resource.DeleteReques
 }
 
 func (r *OrganizationResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if err := validateImportID("organization id", req.ID); err != nil {
+		resp.Diagnostics.AddError("Invalid Import ID", err.Error())
+		return
+	}
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
 }
