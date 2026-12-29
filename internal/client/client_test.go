@@ -3,13 +3,16 @@ package client_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/klock-id/terraform-provider-klock/internal/client"
 )
@@ -161,7 +164,7 @@ func newMockServer(t *testing.T, wantKey string) (*httptest.Server, *mockState) 
 			id := nextID("saml")
 			app := client.AdminSAMLApp{
 				ID: id, Name: in.Name, Slug: "app-" + id, EntityID: in.EntityID, ACSURL: in.ACSURL,
-				NameIDFormat: "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
+				NameIDFormat:     "email",
 				AttributeMapping: map[string]string{}, SignAssertion: true, SignResponse: true,
 				Enabled: true, AccessPolicy: "everyone", AllowedRoleIDs: []string{}, AllowedUserIDs: []string{},
 				IdpInitURL: "https://auth.test/saml/idp/sso?app=" + id, CreatedAt: time.Now(),
@@ -411,6 +414,14 @@ func newMockServer(t *testing.T, wantKey string) (*httptest.Server, *mockState) 
 			}
 			st.domains[in.Domain] = dv
 			writeJSON(w, http.StatusOK, dv)
+		case strings.HasPrefix(p, "/api/v1/admin/domain-verifications/") && r.Method == http.MethodGet:
+			dom := strings.TrimPrefix(p, "/api/v1/admin/domain-verifications/")
+			dv, ok := st.domains[dom]
+			if !ok {
+				writeJSON(w, http.StatusNotFound, client.APIError{Code: "not_found", Message: "missing"})
+				return
+			}
+			writeJSON(w, http.StatusOK, dv)
 
 		case p == "/api/v1/admin/api-keys" && r.Method == http.MethodGet:
 			out := make([]client.AdminAPIKey, 0, len(st.apiKeys))
@@ -499,7 +510,7 @@ func newMockServer(t *testing.T, wantKey string) (*httptest.Server, *mockState) 
 				SMTPTLSMode: in.SMTPTLSMode, Templates: in.Templates, SMSProvider: in.SMSProvider,
 				SMSFromNumber: in.SMSFromNumber, SMSTwilioAccountSID: in.SMSTwilioAccountSID,
 				SMSTwilioAuthTokenConfigured: in.SMSTwilioAuthToken != nil && *in.SMSTwilioAuthToken != "",
-				SMSWebhookURL: in.SMSWebhookURL, SMSWebhookSecretConfigured: in.SMSWebhookSecret != nil && *in.SMSWebhookSecret != "",
+				SMSWebhookURL:                in.SMSWebhookURL, SMSWebhookSecretConfigured: in.SMSWebhookSecret != nil && *in.SMSWebhookSecret != "",
 			}
 			w.WriteHeader(http.StatusNoContent)
 
@@ -666,5 +677,334 @@ func TestClientExtendedResources(t *testing.T) {
 	}
 	if _, err := c.UpdateTenantFeatures(ctx, client.TenantFeatures{Features: map[string]bool{"mfa": true}}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestClientSecurityHardening(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. P0-04: Reject invalid path segments before making HTTP requests.
+	var hitCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitCount.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	c, err := client.New(client.Config{Endpoint: srv.URL, APIKey: "klk_api_test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	badIDs := []string{"", ".", "..", "a/b", `a\b`, "a\x00b", "a\nb", "a\tb"}
+	for _, bad := range badIDs {
+		if _, err := c.GetUser(ctx, bad); err == nil {
+			t.Fatalf("expected GetUser(%q) to fail", bad)
+		}
+		if err := c.DeleteSAMLApp(ctx, bad); err == nil {
+			t.Fatalf("expected DeleteSAMLApp(%q) to fail", bad)
+		}
+		if err := c.DeleteBroker(ctx, bad); err == nil {
+			t.Fatalf("expected DeleteBroker(%q) to fail", bad)
+		}
+		if _, err := c.GetEmailDomain(ctx, bad); err == nil {
+			t.Fatalf("expected GetEmailDomain(%q) to fail", bad)
+		}
+		if err := c.RemoveOrganizationMember(ctx, bad); err == nil {
+			t.Fatalf("expected RemoveOrganizationMember(%q) to fail", bad)
+		}
+	}
+	if hitCount.Load() != 0 {
+		t.Fatalf("expected 0 HTTP requests for invalid path segments, got %d", hitCount.Load())
+	}
+
+	// 2. P1-11: Reject all 3xx redirects without following them.
+	var redirectTargetHits atomic.Int32
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirected" {
+			redirectTargetHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.Redirect(w, r, "/redirected", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+	rc, err := client.New(client.Config{Endpoint: redirSrv.URL, APIKey: "klk_api_test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rc.ListClients(ctx); err == nil || !strings.Contains(err.Error(), "unexpected redirect") {
+		t.Fatalf("expected unexpected redirect error, got %v", err)
+	}
+	if redirectTargetHits.Load() != 0 {
+		t.Fatalf("expected redirect not to be followed, got %d target hits", redirectTargetHits.Load())
+	}
+
+	// 3. Empty/whitespace body when out != nil must return an error.
+	emptySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("   \n\t "))
+	}))
+	defer emptySrv.Close()
+	ec, err := client.New(client.Config{Endpoint: emptySrv.URL, APIKey: "klk_api_test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ec.ListClients(ctx); err == nil || !strings.Contains(err.Error(), "empty response body") {
+		t.Fatalf("expected empty response body error, got %v", err)
+	}
+
+	// 4. Redact Bearer, klk_*, and JSON secrets + valid UTF-8 rune truncation across Body, Message, Code, TraceID.
+	longUTF8 := strings.Repeat("é", 300) // 600 bytes, 2-byte UTF-8 runes
+	rawBody := `Bearer secret-jwt-token klk_api_supersecret123 {"clientSecret":"top-secret","token":"tok-123","smsTwilioAuthToken":"tw-sec","sms_twilio_auth_token":"tw-sec2","smsWebhookSecret":"wh-sec","sms_webhook_secret":"wh-sec2","authorization":"auth-val","id_token":"idtok-val"} ` + longUTF8
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/admin/roles" {
+			w.Header().Set("X-Trace-Id", "klk_api_leakedtrace_"+strings.Repeat("é", 100))
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"code":"bad_` + strings.Repeat("é", 100) + `","message":"oops {\"smsTwilioAuthToken\":\"tw-json\",\"id_token\":\"idtok-json\"} ` + longUTF8 + `"}`))
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(rawBody))
+	}))
+	defer errSrv.Close()
+	errc, err := client.New(client.Config{Endpoint: errSrv.URL, APIKey: "klk_api_test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = errc.ListClients(ctx)
+	if err == nil {
+		t.Fatal("expected API error")
+	}
+	msg := err.Error()
+	for _, leak := range []string{"secret-jwt-token", "klk_api_supersecret123", "top-secret", "tok-123", "tw-sec", "tw-sec2", "wh-sec", "wh-sec2", "auth-val", "idtok-val"} {
+		if strings.Contains(msg, leak) {
+			t.Fatalf("expected secret %q to be redacted, got %q", leak, msg)
+		}
+	}
+	if !utf8.ValidString(msg) {
+		t.Fatalf("expected valid UTF-8 after truncation, got invalid UTF-8: %q", msg)
+	}
+
+	_, err = errc.ListRoles(ctx)
+	var structuredErr *client.APIError
+	if !errors.As(err, &structuredErr) {
+		t.Fatalf("expected *client.APIError, got %v", err)
+	}
+	for _, leak := range []string{"tw-json", "idtok-json", "klk_api_leakedtrace"} {
+		if strings.Contains(structuredErr.Error(), leak) {
+			t.Fatalf("expected structured error secret %q to be redacted, got %q", leak, structuredErr.Error())
+		}
+	}
+	if len(structuredErr.Message) > 515 || len(structuredErr.Code) > 131 || len(structuredErr.TraceID) > 131 {
+		t.Fatalf("expected Message/Code/TraceID to be truncated, got lens (%d, %d, %d)", len(structuredErr.Message), len(structuredErr.Code), len(structuredErr.TraceID))
+	}
+	if !utf8.ValidString(structuredErr.Error()) {
+		t.Fatalf("expected valid UTF-8 in structured APIError: %q", structuredErr.Error())
+	}
+
+	// 5. Restrict 5xx retries to 502/503/504 (do not retry 500), and parse HTTP-date Retry-After on 429.
+	var attempts500 atomic.Int32
+	srv500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attempts500.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"code":"internal","message":"boom"}`))
+	}))
+	defer srv500.Close()
+	c500, _ := client.New(client.Config{Endpoint: srv500.URL, APIKey: "klk_api_test"})
+	if _, err := c500.ListClients(ctx); err == nil {
+		t.Fatal("expected 500 error")
+	}
+	if attempts500.Load() != 1 {
+		t.Fatalf("expected 500 not to be retried (1 attempt), got %d", attempts500.Load())
+	}
+
+	var attempts429 atomic.Int32
+	srv429 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if attempts429.Add(1) == 1 {
+			w.Header().Set("Retry-After", time.Now().Add(-1*time.Second).UTC().Format(http.TimeFormat))
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"code":"rate_limited","message":"slow down"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer srv429.Close()
+	c429, _ := client.New(client.Config{Endpoint: srv429.URL, APIKey: "klk_api_test"})
+	if _, err := c429.ListClients(ctx); err != nil {
+		t.Fatalf("expected 429 with HTTP-date Retry-After to retry and succeed, got %v", err)
+	}
+	if attempts429.Load() != 2 {
+		t.Fatalf("expected 2 attempts for 429 retry, got %d", attempts429.Load())
+	}
+}
+
+func TestClientWebhookDisambiguationAndBrokerMutex(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Webhook fallback disambiguates by (URL, EventTypes, Status).
+	var hooksMu sync.Mutex
+	hooks := []client.AdminWebhook{
+		{ID: "wh-1", URL: "https://hooks.example/a", EventTypes: []string{"user.created"}, Status: "active"},
+	}
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hooksMu.Lock()
+		defer hooksMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v1/admin/webhooks" && r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(hooks)
+			return
+		}
+		if r.URL.Path == "/api/v1/admin/webhooks" && r.Method == http.MethodPost {
+			var in client.WebhookInput
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			hooks = append(hooks, client.AdminWebhook{
+				ID: "wh-2", URL: in.URL, EventTypes: in.EventTypes, Status: in.Status,
+			})
+			_ = json.NewEncoder(w).Encode(client.SecretResponse{Secret: "klk_wh_2"})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer whSrv.Close()
+	wc, _ := client.New(client.Config{Endpoint: whSrv.URL, APIKey: "klk_api_test"})
+	wh, _, err := wc.CreateWebhook(ctx, client.WebhookInput{
+		URL:        "https://hooks.example/a",
+		EventTypes: []string{"user.deleted"},
+		Status:     "disabled",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wh.ID != "wh-2" || wh.Status != "disabled" {
+		t.Fatalf("expected wh-2 disabled, got %+v", wh)
+	}
+
+	// 2. Concurrent RemoveDomainFromBroker calls serialize per broker slug.
+	var brkMu sync.Mutex
+	domains := []string{"a.example.com", "b.example.com", "c.example.com"}
+	brkSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v1/admin/brokers" && r.Method == http.MethodGet {
+			brkMu.Lock()
+			cp := append([]string(nil), domains...)
+			brkMu.Unlock()
+			_ = json.NewEncoder(w).Encode([]client.Broker{{Slug: "okta", Protocol: "oidc", EmailDomains: &cp}})
+			return
+		}
+		if r.URL.Path == "/api/v1/admin/brokers/okta" && r.Method == http.MethodPut {
+			var in client.Broker
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			// Simulate slight delay to expose races if not serialized by client.
+			time.Sleep(10 * time.Millisecond)
+			brkMu.Lock()
+			if in.EmailDomains != nil {
+				domains = append([]string(nil), *in.EmailDomains...)
+			}
+			brkMu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer brkSrv.Close()
+	bc, _ := client.New(client.Config{Endpoint: brkSrv.URL, APIKey: "klk_api_test"})
+	var wg sync.WaitGroup
+	for _, d := range []string{"a.example.com", "b.example.com"} {
+		wg.Add(1)
+		go func(dom string) {
+			defer wg.Done()
+			if err := bc.RemoveDomainFromBroker(ctx, "okta", dom); err != nil {
+				t.Errorf("RemoveDomainFromBroker(%s) failed: %v", dom, err)
+			}
+		}(d)
+	}
+	wg.Wait()
+	brkMu.Lock()
+	defer brkMu.Unlock()
+	if len(domains) != 1 || domains[0] != "c.example.com" {
+		t.Fatalf("expected only c.example.com remaining, got %v", domains)
+	}
+
+	// 3. CreateWebhook never hijacks an existing ID; GetWebhook/DeleteWebhook fail on ambiguous URL match.
+	var deleteCalled atomic.Int32
+	var dupMu sync.Mutex
+	dupHooks := []client.AdminWebhook{
+		{ID: "wh-existing-1", URL: "https://hooks.example/dup", EventTypes: []string{"user.created"}, Status: "active"},
+	}
+	dupSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dupMu.Lock()
+		defer dupMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/v1/admin/webhooks" && r.Method == http.MethodGet:
+			_ = json.NewEncoder(w).Encode(dupHooks)
+		case r.URL.Path == "/api/v1/admin/webhooks" && r.Method == http.MethodPost:
+			// Simulate eventual consistency where newly created webhook isn't visible yet in ListWebhooks.
+			_ = json.NewEncoder(w).Encode(client.SecretResponse{Secret: "klk_wh_new"})
+		case strings.HasPrefix(r.URL.Path, "/api/v1/admin/webhooks/") && r.Method == http.MethodDelete:
+			deleteCalled.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer dupSrv.Close()
+	dc, _ := client.New(client.Config{Endpoint: dupSrv.URL, APIKey: "klk_api_test"})
+	createdDup, secDup, err := dc.CreateWebhook(ctx, client.WebhookInput{
+		URL:        "https://hooks.example/dup",
+		EventTypes: []string{"user.created"},
+		Status:     "active",
+	})
+	if err != nil || secDup != "klk_wh_new" {
+		t.Fatalf("CreateWebhook failed: wh=%+v sec=%q err=%v", createdDup, secDup, err)
+	}
+	if createdDup.ID == "wh-existing-1" {
+		t.Fatalf("CreateWebhook must never hijack an existing webhook ID, got %+v", createdDup)
+	}
+	if createdDup.ID != "https://hooks.example/dup" {
+		t.Fatalf("expected URL fallback ID, got %q", createdDup.ID)
+	}
+	// Single URL match succeeds.
+	if got, err := dc.GetWebhook(ctx, "https://hooks.example/dup"); err != nil || got.ID != "wh-existing-1" {
+		t.Fatalf("expected unambiguous single URL lookup to succeed, got wh=%+v err=%v", got, err)
+	}
+	// Add a second webhook with the same URL -> GetWebhook and DeleteWebhook must reject ambiguous URL lookup.
+	dupMu.Lock()
+	dupHooks = append(dupHooks, client.AdminWebhook{
+		ID: "wh-existing-2", URL: "https://hooks.example/dup", EventTypes: []string{"user.deleted"}, Status: "active",
+	})
+	dupMu.Unlock()
+	if _, err := dc.GetWebhook(ctx, "https://hooks.example/dup"); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("expected ambiguous lookup error from GetWebhook, got %v", err)
+	}
+	if err := dc.DeleteWebhook(ctx, "https://hooks.example/dup"); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("expected ambiguous lookup error from DeleteWebhook, got %v", err)
+	}
+	if deleteCalled.Load() != 0 {
+		t.Fatalf("expected no DELETE request on ambiguous webhook lookup, got %d", deleteCalled.Load())
+	}
+
+	// 4. GetEmailDomain maps 405 to ErrUnsupported and keeps 404 as IsNotFound.
+	domSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/admin/domain-verifications/missing.example":
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(client.APIError{Code: "not_found", Message: "missing"})
+		case "/api/v1/admin/domain-verifications/legacy.example":
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_ = json.NewEncoder(w).Encode(client.APIError{Code: "method_not_allowed", Message: "unsupported"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer domSrv.Close()
+	domC, _ := client.New(client.Config{Endpoint: domSrv.URL, APIKey: "klk_api_test"})
+	if _, err := domC.GetEmailDomain(ctx, "missing.example"); !client.IsNotFound(err) || errors.Is(err, client.ErrUnsupported) {
+		t.Fatalf("expected 404 to be IsNotFound (not ErrUnsupported), got %v", err)
+	}
+	if _, err := domC.GetEmailDomain(ctx, "legacy.example"); !errors.Is(err, client.ErrUnsupported) {
+		t.Fatalf("expected 405 to be ErrUnsupported, got %v", err)
 	}
 }

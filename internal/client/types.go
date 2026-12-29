@@ -315,20 +315,20 @@ type ScimTokenSecret struct {
 
 // Broker matches klock-core Broker JSON schema.
 type Broker struct {
-	Slug             string   `json:"slug"`
-	Protocol         string   `json:"protocol"`
-	ClientID         string   `json:"clientId,omitempty"`
-	ClientSecret     *string  `json:"clientSecret,omitempty"`
-	Issuer           string   `json:"issuer,omitempty"`
-	AuthorizationURL string   `json:"authorizationUrl,omitempty"`
-	TokenURL         string   `json:"tokenUrl,omitempty"`
-	JWKSURL          string   `json:"jwksUrl,omitempty"`
-	UserInfoURL      string   `json:"userInfoUrl,omitempty"`
-	Scopes           []string `json:"scopes,omitempty"`
-	IDPMetadataXML   *string  `json:"idpMetadataXml,omitempty"`
-	EmailDomains     []string `json:"emailDomains,omitempty"`
-	Enabled          *bool    `json:"enabled,omitempty"`
-	OrganizationID   *string  `json:"organizationId,omitempty"`
+	Slug             string    `json:"slug"`
+	Protocol         string    `json:"protocol"`
+	ClientID         string    `json:"clientId,omitempty"`
+	ClientSecret     *string   `json:"clientSecret,omitempty"`
+	Issuer           string    `json:"issuer,omitempty"`
+	AuthorizationURL string    `json:"authorizationUrl,omitempty"`
+	TokenURL         string    `json:"tokenUrl,omitempty"`
+	JWKSURL          string    `json:"jwksUrl,omitempty"`
+	UserInfoURL      string    `json:"userInfoUrl,omitempty"`
+	Scopes           *[]string `json:"scopes,omitempty"`
+	IDPMetadataXML   *string   `json:"idpMetadataXml,omitempty"`
+	EmailDomains     *[]string `json:"emailDomains,omitempty"`
+	Enabled          *bool     `json:"enabled,omitempty"`
+	OrganizationID   *string   `json:"organizationId,omitempty"`
 }
 
 // DomainVerificationInput matches klock-core DomainVerificationInput JSON schema.

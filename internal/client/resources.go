@@ -2,9 +2,22 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"time"
 )
+
+func pathSegment(kind, value string) (string, error) {
+	if value == "" || value == "." || value == ".." || strings.ContainsAny(value, "/\\\x00\r\n\t") {
+		return "", fmt.Errorf("klock: invalid %s %q", kind, value)
+	}
+	return url.PathEscape(value), nil
+}
 
 // ListClients returns all OIDC/OAuth2 clients in the tenant.
 func (c *Client) ListClients(ctx context.Context) ([]AdminClient, error) {
@@ -15,7 +28,8 @@ func (c *Client) ListClients(ctx context.Context) ([]AdminClient, error) {
 	return out, nil
 }
 
-// GetClient looks up a client by its UUID primary key.
+// GetClient looks up a client by its UUID primary key, falling back to its
+// OAuth2 client_id when a create follow-up read previously failed.
 func (c *Client) GetClient(ctx context.Context, id string) (*AdminClient, error) {
 	clients, err := c.ListClients(ctx)
 	if err != nil {
@@ -26,7 +40,30 @@ func (c *Client) GetClient(ctx context.Context, id string) (*AdminClient, error)
 			return &clients[i], nil
 		}
 	}
+	for i := range clients {
+		if clients[i].ClientID == id {
+			return &clients[i], nil
+		}
+	}
 	return nil, ErrNotFound
+}
+
+func (c *Client) resolveClientID(ctx context.Context, id string) (string, error) {
+	clients, err := c.ListClients(ctx)
+	if err != nil {
+		return "", err
+	}
+	for i := range clients {
+		if clients[i].ID == id {
+			return clients[i].ID, nil
+		}
+	}
+	for i := range clients {
+		if clients[i].ClientID == id {
+			return clients[i].ID, nil
+		}
+	}
+	return "", ErrNotFound
 }
 
 // GetClientByClientID looks up a client by its OAuth2 client_id.
@@ -43,32 +80,176 @@ func (c *Client) GetClientByClientID(ctx context.Context, clientID string) (*Adm
 	return nil, ErrNotFound
 }
 
+func adminClientFromInput(in ClientInput) AdminClient {
+	out := AdminClient{
+		ID:           in.ClientID,
+		ClientID:     in.ClientID,
+		Name:         in.Name,
+		Confidential: in.Confidential,
+		GrantTypes:   slices.Clone(in.GrantTypes),
+		RedirectURIs: slices.Clone(in.RedirectURIs),
+		Scopes:       slices.Clone(in.Scopes),
+	}
+	if in.DefaultScopes != nil {
+		out.DefaultScopes = slices.Clone(*in.DefaultScopes)
+	}
+	if in.PostLogoutRedirectURIs != nil {
+		out.PostLogoutRedirectURIs = slices.Clone(*in.PostLogoutRedirectURIs)
+	}
+	if in.WebOrigins != nil {
+		out.WebOrigins = slices.Clone(*in.WebOrigins)
+	}
+	if in.RequirePKCE != nil {
+		out.RequirePKCE = *in.RequirePKCE
+	}
+	if in.Enabled != nil {
+		out.Enabled = *in.Enabled
+	}
+	if in.ConsentRequired != nil {
+		out.ConsentRequired = *in.ConsentRequired
+	}
+	if in.DisplayClientOnScreen != nil {
+		out.DisplayClientOnScreen = *in.DisplayClientOnScreen
+	}
+	if in.ConsentScreenText != nil {
+		out.ConsentScreenText = *in.ConsentScreenText
+	}
+	if in.Description != nil {
+		out.Description = *in.Description
+	}
+	if in.RootURL != nil {
+		out.RootURL = *in.RootURL
+	}
+	if in.HomeURL != nil {
+		out.HomeURL = *in.HomeURL
+	}
+	if in.AdminURL != nil {
+		out.AdminURL = *in.AdminURL
+	}
+	if in.LoginTheme != nil {
+		out.LoginTheme = *in.LoginTheme
+	}
+	if in.FrontChannelLogoutEnabled != nil {
+		out.FrontChannelLogoutEnabled = *in.FrontChannelLogoutEnabled
+	}
+	if in.BackchannelLogoutURL != nil {
+		out.BackchannelLogoutURL = *in.BackchannelLogoutURL
+	}
+	if in.BackchannelLogoutSessionRequired != nil {
+		out.BackchannelLogoutSessionRequired = *in.BackchannelLogoutSessionRequired
+	}
+	if in.BackchannelLogoutRevokeOffline != nil {
+		out.BackchannelLogoutRevokeOffline = *in.BackchannelLogoutRevokeOffline
+	}
+	if in.LogoutConfirmation != nil {
+		out.LogoutConfirmation = *in.LogoutConfirmation
+	}
+	if in.RequireDPoP != nil {
+		out.RequireDPoP = *in.RequireDPoP
+	}
+	if in.AlwaysDisplayInUI != nil {
+		out.AlwaysDisplayInUI = *in.AlwaysDisplayInUI
+	}
+	if in.AccessPolicy != nil {
+		out.AccessPolicy = *in.AccessPolicy
+	}
+	if in.AllowedRoles != nil {
+		out.AllowedRoles = slices.Clone(*in.AllowedRoles)
+	}
+	if in.AllowedUserIDs != nil {
+		out.AllowedUserIDs = slices.Clone(*in.AllowedUserIDs)
+	}
+	if in.AccessTokenTTLSeconds != nil {
+		out.AccessTokenTTLSeconds = *in.AccessTokenTTLSeconds
+	}
+	if in.IDTokenTTLSeconds != nil {
+		out.IDTokenTTLSeconds = *in.IDTokenTTLSeconds
+	}
+	if in.RefreshTokenTTLSeconds != nil {
+		out.RefreshTokenTTLSeconds = *in.RefreshTokenTTLSeconds
+	}
+	if in.DefaultMaxAgeSeconds != nil {
+		out.DefaultMaxAgeSeconds = *in.DefaultMaxAgeSeconds
+	}
+	if in.IDTokenSignedResponseAlg != nil {
+		out.IDTokenSignedResponseAlg = *in.IDTokenSignedResponseAlg
+	}
+	if in.TokenEndpointAuthMethod != nil {
+		out.TokenEndpointAuthMethod = *in.TokenEndpointAuthMethod
+	}
+	if in.JWKSURI != nil {
+		out.JWKSURI = *in.JWKSURI
+	}
+	if in.JWKSJSON != nil {
+		out.JWKSJSON = *in.JWKSJSON
+	}
+	return out
+}
+
 // CreateClient creates an OIDC/OAuth2 client and returns the persisted client
 // alongside its plaintext client secret (empty for public or private_key_jwt clients).
 func (c *Client) CreateClient(ctx context.Context, in ClientInput) (*AdminClient, string, error) {
+	before, err := c.ListClients(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	existing := make(map[string]struct{}, len(before))
+	for _, cl := range before {
+		existing[cl.ID] = struct{}{}
+	}
 	var sec SecretResponse
 	if err := c.do(ctx, http.MethodPost, "/api/v1/admin/clients", in, &sec); err != nil {
 		return nil, "", err
 	}
-	created, err := c.GetClientByClientID(ctx, in.ClientID)
+	after, err := c.ListClients(ctx)
 	if err != nil {
-		return nil, "", fmt.Errorf("klock: created client %q not found on follow-up read: %w", in.ClientID, err)
+		// Preserve the one-time secret and a reconcilable identifier so the
+		// next refresh can resolve the real UUID.
+		fallback := adminClientFromInput(in)
+		return &fallback, sec.Secret, nil
 	}
-	return created, sec.Secret, nil
+	for i := range after {
+		if _, seen := existing[after[i].ID]; !seen && after[i].ClientID == in.ClientID {
+			return &after[i], sec.Secret, nil
+		}
+	}
+	for i := range after {
+		if after[i].ClientID == in.ClientID {
+			return &after[i], sec.Secret, nil
+		}
+	}
+	fallback := adminClientFromInput(in)
+	return &fallback, sec.Secret, nil
 }
 
 // UpdateClient updates an OIDC/OAuth2 client and returns the refreshed representation.
 func (c *Client) UpdateClient(ctx context.Context, id string, in ClientInput) (*AdminClient, error) {
-	if err := c.do(ctx, http.MethodPut, "/api/v1/admin/clients/"+id, in, nil); err != nil {
+	resolved, err := c.resolveClientID(ctx, id)
+	if err != nil {
 		return nil, err
 	}
-	return c.GetClient(ctx, id)
+	seg, err := pathSegment("client id", resolved)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.do(ctx, http.MethodPut, "/api/v1/admin/clients/"+seg, in, nil); err != nil {
+		return nil, err
+	}
+	return c.GetClient(ctx, resolved)
 }
 
 // RotateClientSecret rotates the secret of a confidential client and returns the new secret.
 func (c *Client) RotateClientSecret(ctx context.Context, id string) (string, error) {
+	resolved, err := c.resolveClientID(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	seg, err := pathSegment("client id", resolved)
+	if err != nil {
+		return "", err
+	}
 	var sec SecretResponse
-	if err := c.do(ctx, http.MethodPost, "/api/v1/admin/clients/"+id+"/rotate", nil, &sec); err != nil {
+	if err := c.do(ctx, http.MethodPost, "/api/v1/admin/clients/"+seg+"/rotate", nil, &sec); err != nil {
 		return "", err
 	}
 	return sec.Secret, nil
@@ -76,7 +257,18 @@ func (c *Client) RotateClientSecret(ctx context.Context, id string) (string, err
 
 // DeleteClient deletes an OIDC/OAuth2 client (404 is treated as already deleted).
 func (c *Client) DeleteClient(ctx context.Context, id string) error {
-	err := c.do(ctx, http.MethodDelete, "/api/v1/admin/clients/"+id, nil, nil)
+	resolved, err := c.resolveClientID(ctx, id)
+	if IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	seg, err := pathSegment("client id", resolved)
+	if err != nil {
+		return err
+	}
+	err = c.do(ctx, http.MethodDelete, "/api/v1/admin/clients/"+seg, nil, nil)
 	if IsNotFound(err) {
 		return nil
 	}
@@ -117,8 +309,12 @@ func (c *Client) CreateSAMLApp(ctx context.Context, in SAMLAppInput) (*AdminSAML
 
 // UpdateSAMLApp updates a SAML 2.0 Service Provider integration.
 func (c *Client) UpdateSAMLApp(ctx context.Context, id string, in SAMLAppInput) (*AdminSAMLApp, error) {
+	seg, err := pathSegment("saml app id", id)
+	if err != nil {
+		return nil, err
+	}
 	var out AdminSAMLApp
-	if err := c.do(ctx, http.MethodPut, "/api/v1/admin/saml-apps/"+id, in, &out); err != nil {
+	if err := c.do(ctx, http.MethodPut, "/api/v1/admin/saml-apps/"+seg, in, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -126,7 +322,11 @@ func (c *Client) UpdateSAMLApp(ctx context.Context, id string, in SAMLAppInput) 
 
 // DeleteSAMLApp deletes a SAML 2.0 Service Provider integration.
 func (c *Client) DeleteSAMLApp(ctx context.Context, id string) error {
-	err := c.do(ctx, http.MethodDelete, "/api/v1/admin/saml-apps/"+id, nil, nil)
+	seg, err := pathSegment("saml app id", id)
+	if err != nil {
+		return err
+	}
+	err = c.do(ctx, http.MethodDelete, "/api/v1/admin/saml-apps/"+seg, nil, nil)
 	if IsNotFound(err) {
 		return nil
 	}
@@ -167,8 +367,12 @@ func (c *Client) CreateClientScope(ctx context.Context, in ClientScopeInput) (*A
 
 // UpdateClientScope updates an OIDC client scope.
 func (c *Client) UpdateClientScope(ctx context.Context, id string, in ClientScopeInput) (*AdminClientScope, error) {
+	seg, err := pathSegment("client scope id", id)
+	if err != nil {
+		return nil, err
+	}
 	var out AdminClientScope
-	if err := c.do(ctx, http.MethodPut, "/api/v1/admin/client-scopes/"+id, in, &out); err != nil {
+	if err := c.do(ctx, http.MethodPut, "/api/v1/admin/client-scopes/"+seg, in, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -176,7 +380,11 @@ func (c *Client) UpdateClientScope(ctx context.Context, id string, in ClientScop
 
 // DeleteClientScope deletes a custom OIDC client scope.
 func (c *Client) DeleteClientScope(ctx context.Context, id string) error {
-	err := c.do(ctx, http.MethodDelete, "/api/v1/admin/client-scopes/"+id, nil, nil)
+	seg, err := pathSegment("client scope id", id)
+	if err != nil {
+		return err
+	}
+	err = c.do(ctx, http.MethodDelete, "/api/v1/admin/client-scopes/"+seg, nil, nil)
 	if IsNotFound(err) {
 		return nil
 	}
@@ -192,7 +400,8 @@ func (c *Client) ListRoles(ctx context.Context) ([]AdminRole, error) {
 	return out, nil
 }
 
-// GetRole looks up a role by its UUID.
+// GetRole looks up a role by its UUID, falling back to its exact name when a
+// create follow-up read previously failed.
 func (c *Client) GetRole(ctx context.Context, id string) (*AdminRole, error) {
 	roles, err := c.ListRoles(ctx)
 	if err != nil {
@@ -203,37 +412,92 @@ func (c *Client) GetRole(ctx context.Context, id string) (*AdminRole, error) {
 			return &roles[i], nil
 		}
 	}
+	for i := range roles {
+		if roles[i].Name == id {
+			return &roles[i], nil
+		}
+	}
 	return nil, ErrNotFound
+}
+
+func (c *Client) resolveRoleID(ctx context.Context, id string) (string, error) {
+	roles, err := c.ListRoles(ctx)
+	if err != nil {
+		return "", err
+	}
+	for i := range roles {
+		if roles[i].ID == id {
+			return roles[i].ID, nil
+		}
+	}
+	for i := range roles {
+		if roles[i].Name == id {
+			return roles[i].ID, nil
+		}
+	}
+	return "", ErrNotFound
 }
 
 // CreateRole creates an RBAC role and returns the persisted record.
 func (c *Client) CreateRole(ctx context.Context, in RoleInput) (*AdminRole, error) {
-	if err := c.do(ctx, http.MethodPost, "/api/v1/admin/roles", in, nil); err != nil {
-		return nil, err
-	}
-	roles, err := c.ListRoles(ctx)
+	before, err := c.ListRoles(ctx)
 	if err != nil {
 		return nil, err
 	}
-	for i := range roles {
-		if roles[i].Name == in.Name {
-			return &roles[i], nil
+	existing := make(map[string]struct{}, len(before))
+	for _, r := range before {
+		existing[r.ID] = struct{}{}
+	}
+	if err := c.do(ctx, http.MethodPost, "/api/v1/admin/roles", in, nil); err != nil {
+		return nil, err
+	}
+	after, err := c.ListRoles(ctx)
+	if err != nil {
+		return &AdminRole{ID: in.Name, Name: in.Name, Description: in.Description, Permissions: in.Permissions}, nil
+	}
+	for i := range after {
+		if _, seen := existing[after[i].ID]; !seen && after[i].Name == in.Name {
+			return &after[i], nil
 		}
 	}
-	return nil, fmt.Errorf("klock: created role %q not found on follow-up read: %w", in.Name, ErrNotFound)
+	for i := range after {
+		if after[i].Name == in.Name {
+			return &after[i], nil
+		}
+	}
+	return &AdminRole{ID: in.Name, Name: in.Name, Description: in.Description, Permissions: in.Permissions}, nil
 }
 
 // UpdateRole updates an RBAC role and returns the refreshed record.
 func (c *Client) UpdateRole(ctx context.Context, id string, in RoleInput) (*AdminRole, error) {
-	if err := c.do(ctx, http.MethodPut, "/api/v1/admin/roles/"+id, in, nil); err != nil {
+	resolved, err := c.resolveRoleID(ctx, id)
+	if err != nil {
 		return nil, err
 	}
-	return c.GetRole(ctx, id)
+	seg, err := pathSegment("role id", resolved)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.do(ctx, http.MethodPut, "/api/v1/admin/roles/"+seg, in, nil); err != nil {
+		return nil, err
+	}
+	return c.GetRole(ctx, resolved)
 }
 
 // DeleteRole deletes an RBAC role.
 func (c *Client) DeleteRole(ctx context.Context, id string) error {
-	err := c.do(ctx, http.MethodDelete, "/api/v1/admin/roles/"+id, nil, nil)
+	resolved, err := c.resolveRoleID(ctx, id)
+	if IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	seg, err := pathSegment("role id", resolved)
+	if err != nil {
+		return err
+	}
+	err = c.do(ctx, http.MethodDelete, "/api/v1/admin/roles/"+seg, nil, nil)
 	if IsNotFound(err) {
 		return nil
 	}
@@ -249,7 +513,9 @@ func (c *Client) ListWebhooks(ctx context.Context) ([]AdminWebhook, error) {
 	return out, nil
 }
 
-// GetWebhook looks up a webhook endpoint by its UUID.
+// GetWebhook looks up a webhook endpoint by its UUID, falling back to its URL
+// when a create follow-up read previously failed (only if the URL matches
+// unambiguously).
 func (c *Client) GetWebhook(ctx context.Context, id string) (*AdminWebhook, error) {
 	hooks, err := c.ListWebhooks(ctx)
 	if err != nil {
@@ -260,7 +526,55 @@ func (c *Client) GetWebhook(ctx context.Context, id string) (*AdminWebhook, erro
 			return &hooks[i], nil
 		}
 	}
+	var match *AdminWebhook
+	matchCount := 0
+	for i := range hooks {
+		if hooks[i].URL == id {
+			match = &hooks[i]
+			matchCount++
+		}
+	}
+	if matchCount == 1 {
+		return match, nil
+	}
+	if matchCount > 1 {
+		return nil, fmt.Errorf("klock: ambiguous webhook lookup for URL %q: matched %d webhooks", id, matchCount)
+	}
 	return nil, ErrNotFound
+}
+
+func (c *Client) resolveWebhookID(ctx context.Context, id string) (string, error) {
+	hooks, err := c.ListWebhooks(ctx)
+	if err != nil {
+		return "", err
+	}
+	for i := range hooks {
+		if hooks[i].ID == id {
+			return hooks[i].ID, nil
+		}
+	}
+	var matchedID string
+	matchCount := 0
+	for i := range hooks {
+		if hooks[i].URL == id {
+			matchedID = hooks[i].ID
+			matchCount++
+		}
+	}
+	if matchCount == 1 {
+		return matchedID, nil
+	}
+	if matchCount > 1 {
+		return "", fmt.Errorf("klock: ambiguous webhook lookup for URL %q: matched %d webhooks", id, matchCount)
+	}
+	return "", ErrNotFound
+}
+
+func webhookMatchesInput(h AdminWebhook, in WebhookInput) bool {
+	if h.URL != in.URL || h.Status != in.Status {
+		return false
+	}
+	return slices.Equal(h.EventTypes, in.EventTypes)
 }
 
 // CreateWebhook creates a webhook endpoint and returns the persisted record and signing secret.
@@ -279,28 +593,49 @@ func (c *Client) CreateWebhook(ctx context.Context, in WebhookInput) (*AdminWebh
 	}
 	after, err := c.ListWebhooks(ctx)
 	if err != nil {
-		return nil, "", err
+		return &AdminWebhook{ID: in.URL, URL: in.URL, EventTypes: slices.Clone(in.EventTypes), Status: in.Status}, sec.Secret, nil
+	}
+	for i := range after {
+		if _, seen := existing[after[i].ID]; !seen && webhookMatchesInput(after[i], in) {
+			return &after[i], sec.Secret, nil
+		}
 	}
 	for i := range after {
 		if _, seen := existing[after[i].ID]; !seen && after[i].URL == in.URL {
 			return &after[i], sec.Secret, nil
 		}
 	}
-	return nil, "", fmt.Errorf("klock: created webhook %q not found on follow-up read: %w", in.URL, ErrNotFound)
+	return &AdminWebhook{ID: in.URL, URL: in.URL, EventTypes: slices.Clone(in.EventTypes), Status: in.Status}, sec.Secret, nil
 }
 
 // UpdateWebhook updates a webhook endpoint and returns the refreshed record.
 func (c *Client) UpdateWebhook(ctx context.Context, id string, in WebhookInput) (*AdminWebhook, error) {
-	if err := c.do(ctx, http.MethodPut, "/api/v1/admin/webhooks/"+id, in, nil); err != nil {
+	resolved, err := c.resolveWebhookID(ctx, id)
+	if err != nil {
 		return nil, err
 	}
-	return c.GetWebhook(ctx, id)
+	seg, err := pathSegment("webhook id", resolved)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.do(ctx, http.MethodPut, "/api/v1/admin/webhooks/"+seg, in, nil); err != nil {
+		return nil, err
+	}
+	return c.GetWebhook(ctx, resolved)
 }
 
 // RotateWebhookSecret rotates the webhook signing secret and returns the new secret.
 func (c *Client) RotateWebhookSecret(ctx context.Context, id string) (string, error) {
+	resolved, err := c.resolveWebhookID(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	seg, err := pathSegment("webhook id", resolved)
+	if err != nil {
+		return "", err
+	}
 	var sec SecretResponse
-	if err := c.do(ctx, http.MethodPost, "/api/v1/admin/webhooks/"+id+"/rotate", nil, &sec); err != nil {
+	if err := c.do(ctx, http.MethodPost, "/api/v1/admin/webhooks/"+seg+"/rotate", nil, &sec); err != nil {
 		return "", err
 	}
 	return sec.Secret, nil
@@ -308,7 +643,18 @@ func (c *Client) RotateWebhookSecret(ctx context.Context, id string) (string, er
 
 // DeleteWebhook deletes a webhook endpoint.
 func (c *Client) DeleteWebhook(ctx context.Context, id string) error {
-	err := c.do(ctx, http.MethodDelete, "/api/v1/admin/webhooks/"+id, nil, nil)
+	resolved, err := c.resolveWebhookID(ctx, id)
+	if IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	seg, err := pathSegment("webhook id", resolved)
+	if err != nil {
+		return err
+	}
+	err = c.do(ctx, http.MethodDelete, "/api/v1/admin/webhooks/"+seg, nil, nil)
 	if IsNotFound(err) {
 		return nil
 	}
@@ -326,8 +672,12 @@ func (c *Client) CreateUser(ctx context.Context, in CreateUserInput) (*AdminUser
 
 // GetUser reads a tenant user by UUID.
 func (c *Client) GetUser(ctx context.Context, id string) (*AdminUser, error) {
+	seg, err := pathSegment("user id", id)
+	if err != nil {
+		return nil, err
+	}
 	var out AdminUser
-	if err := c.do(ctx, http.MethodGet, "/api/v1/admin/users/"+id, nil, &out); err != nil {
+	if err := c.do(ctx, http.MethodGet, "/api/v1/admin/users/"+seg, nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -335,7 +685,11 @@ func (c *Client) GetUser(ctx context.Context, id string) (*AdminUser, error) {
 
 // UpdateUser patches a tenant user's public metadata and role assignments.
 func (c *Client) UpdateUser(ctx context.Context, id string, in UpdateUserInput) (*AdminUser, error) {
-	if err := c.do(ctx, http.MethodPatch, "/api/v1/admin/users/"+id, in, nil); err != nil {
+	seg, err := pathSegment("user id", id)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.do(ctx, http.MethodPatch, "/api/v1/admin/users/"+seg, in, nil); err != nil {
 		return nil, err
 	}
 	return c.GetUser(ctx, id)
@@ -343,7 +697,11 @@ func (c *Client) UpdateUser(ctx context.Context, id string, in UpdateUserInput) 
 
 // DeleteUser deletes a tenant user.
 func (c *Client) DeleteUser(ctx context.Context, id string) error {
-	err := c.do(ctx, http.MethodDelete, "/api/v1/admin/users/"+id, nil, nil)
+	seg, err := pathSegment("user id", id)
+	if err != nil {
+		return err
+	}
+	err = c.do(ctx, http.MethodDelete, "/api/v1/admin/users/"+seg, nil, nil)
 	if IsNotFound(err) {
 		return nil
 	}
@@ -361,8 +719,12 @@ func (c *Client) ListOutboundScimTargets(ctx context.Context) ([]OutboundScimTar
 
 // GetOutboundScimTarget reads an outbound SCIM target by UUID.
 func (c *Client) GetOutboundScimTarget(ctx context.Context, id string) (*OutboundScimTarget, error) {
+	seg, err := pathSegment("scim target id", id)
+	if err != nil {
+		return nil, err
+	}
 	var out OutboundScimTarget
-	if err := c.do(ctx, http.MethodGet, "/api/v1/admin/scim/outbound/"+id, nil, &out); err != nil {
+	if err := c.do(ctx, http.MethodGet, "/api/v1/admin/scim/outbound/"+seg, nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -379,8 +741,12 @@ func (c *Client) CreateOutboundScimTarget(ctx context.Context, in OutboundScimTa
 
 // UpdateOutboundScimTarget updates an outbound SCIM 2.0 target.
 func (c *Client) UpdateOutboundScimTarget(ctx context.Context, id string, in OutboundScimTargetInput) (*OutboundScimTarget, error) {
+	seg, err := pathSegment("scim target id", id)
+	if err != nil {
+		return nil, err
+	}
 	var out OutboundScimTarget
-	if err := c.do(ctx, http.MethodPut, "/api/v1/admin/scim/outbound/"+id, in, &out); err != nil {
+	if err := c.do(ctx, http.MethodPut, "/api/v1/admin/scim/outbound/"+seg, in, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -388,7 +754,11 @@ func (c *Client) UpdateOutboundScimTarget(ctx context.Context, id string, in Out
 
 // DeleteOutboundScimTarget deletes an outbound SCIM 2.0 target.
 func (c *Client) DeleteOutboundScimTarget(ctx context.Context, id string) error {
-	err := c.do(ctx, http.MethodDelete, "/api/v1/admin/scim/outbound/"+id, nil, nil)
+	seg, err := pathSegment("scim target id", id)
+	if err != nil {
+		return err
+	}
+	err = c.do(ctx, http.MethodDelete, "/api/v1/admin/scim/outbound/"+seg, nil, nil)
 	if IsNotFound(err) {
 		return nil
 	}
@@ -432,8 +802,12 @@ func (c *Client) CreateScimToken(ctx context.Context, in ScimTokenInput) (*ScimT
 
 // RotateScimToken mints a new SCIM bearer token with a new UUID and revokes the previous one.
 func (c *Client) RotateScimToken(ctx context.Context, id string) (*ScimTokenSecret, error) {
+	seg, err := pathSegment("scim token id", id)
+	if err != nil {
+		return nil, err
+	}
 	var out ScimTokenSecret
-	if err := c.do(ctx, http.MethodPost, "/api/v1/admin/scim/tokens/"+id+"/rotate", nil, &out); err != nil {
+	if err := c.do(ctx, http.MethodPost, "/api/v1/admin/scim/tokens/"+seg+"/rotate", nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -441,7 +815,11 @@ func (c *Client) RotateScimToken(ctx context.Context, id string) (*ScimTokenSecr
 
 // RevokeScimToken revokes an inbound SCIM bearer token.
 func (c *Client) RevokeScimToken(ctx context.Context, id string) error {
-	err := c.do(ctx, http.MethodDelete, "/api/v1/admin/scim/tokens/"+id, nil, nil)
+	seg, err := pathSegment("scim token id", id)
+	if err != nil {
+		return err
+	}
+	err = c.do(ctx, http.MethodDelete, "/api/v1/admin/scim/tokens/"+seg, nil, nil)
 	if IsNotFound(err) {
 		return nil
 	}
@@ -473,25 +851,94 @@ func (c *Client) GetBroker(ctx context.Context, slug string) (*Broker, error) {
 
 // SaveBroker creates or updates an external identity provider broker and reads it back.
 func (c *Client) SaveBroker(ctx context.Context, slug string, in Broker) (*Broker, error) {
-	if err := c.do(ctx, http.MethodPut, "/api/v1/admin/brokers/"+slug, in, nil); err != nil {
+	seg, err := pathSegment("broker slug", slug)
+	if err != nil {
 		return nil, err
 	}
-	return c.GetBroker(ctx, slug)
+	if err := c.do(ctx, http.MethodPut, "/api/v1/admin/brokers/"+seg, in, nil); err != nil {
+		return nil, err
+	}
+	out, err := c.GetBroker(ctx, slug)
+	if err != nil {
+		fallback := in
+		fallback.Slug = slug
+		fallback.ClientSecret = nil
+		fallback.IDPMetadataXML = nil
+		return &fallback, nil
+	}
+	return out, nil
 }
 
 // DeleteBroker deletes an external identity provider broker.
 func (c *Client) DeleteBroker(ctx context.Context, slug string) error {
-	err := c.do(ctx, http.MethodDelete, "/api/v1/admin/brokers/"+slug, nil, nil)
+	seg, err := pathSegment("broker slug", slug)
+	if err != nil {
+		return err
+	}
+	err = c.do(ctx, http.MethodDelete, "/api/v1/admin/brokers/"+seg, nil, nil)
 	if IsNotFound(err) {
 		return nil
 	}
 	return err
 }
 
+func (c *Client) brokerMutex(slug string) *sync.Mutex {
+	mu, _ := c.brokerMu.LoadOrStore(slug, &sync.Mutex{})
+	return mu.(*sync.Mutex)
+}
+
+// RemoveDomainFromBroker removes a domain from a broker's email_domains list
+// under a per-broker mutex to avoid concurrent read-modify-write races.
+func (c *Client) RemoveDomainFromBroker(ctx context.Context, slug, domain string) error {
+	mu := c.brokerMutex(slug)
+	mu.Lock()
+	defer mu.Unlock()
+	broker, err := c.GetBroker(ctx, slug)
+	if IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	remaining := make([]string, 0)
+	if broker.EmailDomains != nil {
+		for _, d := range *broker.EmailDomains {
+			if d != domain {
+				remaining = append(remaining, d)
+			}
+		}
+	}
+	broker.EmailDomains = &remaining
+	_, err = c.SaveBroker(ctx, slug, *broker)
+	return err
+}
+
+// ErrUnsupported is returned when the server does not expose an endpoint.
+var ErrUnsupported = fmt.Errorf("klock: endpoint not supported by server")
+
 // VerifyEmailDomain creates or checks a DNS TXT ownership proof for an email domain.
 func (c *Client) VerifyEmailDomain(ctx context.Context, in DomainVerificationInput) (*DomainVerification, error) {
 	var out DomainVerification
 	if err := c.do(ctx, http.MethodPost, "/api/v1/admin/domain-verifications", in, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// GetEmailDomain reads a DNS TXT ownership proof without mutating server state.
+// Servers that only expose the legacy POST endpoint return ErrUnsupported.
+func (c *Client) GetEmailDomain(ctx context.Context, domain string) (*DomainVerification, error) {
+	seg, err := pathSegment("domain", domain)
+	if err != nil {
+		return nil, err
+	}
+	var out DomainVerification
+	err = c.do(ctx, http.MethodGet, "/api/v1/admin/domain-verifications/"+seg, nil, &out)
+	if err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusMethodNotAllowed {
+			return nil, ErrUnsupported
+		}
 		return nil, err
 	}
 	return &out, nil
@@ -506,7 +953,8 @@ func (c *Client) ListAPIKeys(ctx context.Context) ([]AdminAPIKey, error) {
 	return out, nil
 }
 
-// GetAPIKey looks up an active (non-revoked) Tenant Admin API key by UUID.
+// GetAPIKey looks up an active (non-revoked) Tenant Admin API key by UUID,
+// falling back to its key prefix when a create follow-up read previously failed.
 func (c *Client) GetAPIKey(ctx context.Context, id string) (*AdminAPIKey, error) {
 	keys, err := c.ListAPIKeys(ctx)
 	if err != nil {
@@ -520,7 +968,48 @@ func (c *Client) GetAPIKey(ctx context.Context, id string) (*AdminAPIKey, error)
 			return &keys[i], nil
 		}
 	}
+	for i := range keys {
+		if keys[i].Prefix == id {
+			if keys[i].RevokedAt != nil {
+				return nil, ErrNotFound
+			}
+			return &keys[i], nil
+		}
+	}
 	return nil, ErrNotFound
+}
+
+func (c *Client) resolveAPIKeyID(ctx context.Context, id string) (string, error) {
+	keys, err := c.ListAPIKeys(ctx)
+	if err != nil {
+		return "", err
+	}
+	for i := range keys {
+		if keys[i].ID == id {
+			return keys[i].ID, nil
+		}
+	}
+	for i := range keys {
+		if keys[i].Prefix == id {
+			return keys[i].ID, nil
+		}
+	}
+	return "", ErrNotFound
+}
+
+func adminAPIKeyFromInput(prefix string, in CreateAPIKeyInput) AdminAPIKey {
+	out := AdminAPIKey{
+		ID:     prefix,
+		Name:   in.Name,
+		Prefix: prefix,
+		Scopes: slices.Clone(in.Scopes),
+	}
+	if in.ExpiresAt != nil {
+		if t, err := time.Parse(time.RFC3339, *in.ExpiresAt); err == nil {
+			out.ExpiresAt = &t
+		}
+	}
+	return out
 }
 
 // CreateAPIKey creates a Tenant Admin API key and returns the persisted record and secret.
@@ -529,13 +1018,14 @@ func (c *Client) CreateAPIKey(ctx context.Context, in CreateAPIKeyInput) (*Admin
 	if err := c.do(ctx, http.MethodPost, "/api/v1/admin/api-keys", in, &sec); err != nil {
 		return nil, "", err
 	}
-	keys, err := c.ListAPIKeys(ctx)
-	if err != nil {
-		return nil, "", err
-	}
 	prefix := sec.Secret
 	if len(prefix) > 16 {
 		prefix = prefix[:16]
+	}
+	keys, err := c.ListAPIKeys(ctx)
+	if err != nil {
+		fallback := adminAPIKeyFromInput(prefix, in)
+		return &fallback, sec.Secret, nil
 	}
 	for i := range keys {
 		if keys[i].RevokedAt == nil && keys[i].Prefix == prefix && keys[i].Name == in.Name {
@@ -547,12 +1037,24 @@ func (c *Client) CreateAPIKey(ctx context.Context, in CreateAPIKeyInput) (*Admin
 			return &keys[i], sec.Secret, nil
 		}
 	}
-	return nil, "", fmt.Errorf("klock: created api key %q not found on follow-up read: %w", in.Name, ErrNotFound)
+	fallback := adminAPIKeyFromInput(prefix, in)
+	return &fallback, sec.Secret, nil
 }
 
 // RevokeAPIKey revokes a Tenant Admin API key.
 func (c *Client) RevokeAPIKey(ctx context.Context, id string) error {
-	err := c.do(ctx, http.MethodDelete, "/api/v1/admin/api-keys/"+id, nil, nil)
+	resolved, err := c.resolveAPIKeyID(ctx, id)
+	if IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	seg, err := pathSegment("api key id", resolved)
+	if err != nil {
+		return err
+	}
+	err = c.do(ctx, http.MethodDelete, "/api/v1/admin/api-keys/"+seg, nil, nil)
 	if IsNotFound(err) {
 		return nil
 	}
@@ -572,7 +1074,8 @@ func (c *Client) ListOrganizations(ctx context.Context, summary bool) ([]AdminOr
 	return out, nil
 }
 
-// GetOrganization looks up an organization by UUID.
+// GetOrganization looks up an organization by UUID, falling back to its slug
+// when a create follow-up read previously failed.
 func (c *Client) GetOrganization(ctx context.Context, id string) (*AdminOrganization, error) {
 	orgs, err := c.ListOrganizations(ctx, true)
 	if err != nil {
@@ -583,24 +1086,42 @@ func (c *Client) GetOrganization(ctx context.Context, id string) (*AdminOrganiza
 			return &orgs[i], nil
 		}
 	}
+	for i := range orgs {
+		if orgs[i].Slug == id {
+			return &orgs[i], nil
+		}
+	}
 	return nil, ErrNotFound
 }
 
 // CreateOrganization creates an organization and returns the persisted record.
 func (c *Client) CreateOrganization(ctx context.Context, in CreateOrganizationInput) (*AdminOrganization, error) {
+	before, err := c.ListOrganizations(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	existing := make(map[string]struct{}, len(before))
+	for _, o := range before {
+		existing[o.ID] = struct{}{}
+	}
 	if err := c.do(ctx, http.MethodPost, "/api/v1/admin/organizations", in, nil); err != nil {
 		return nil, err
 	}
 	orgs, err := c.ListOrganizations(ctx, true)
 	if err != nil {
-		return nil, err
+		return &AdminOrganization{ID: in.Slug, Name: in.Name, Slug: in.Slug}, nil
+	}
+	for i := range orgs {
+		if _, seen := existing[orgs[i].ID]; !seen && orgs[i].Slug == in.Slug {
+			return &orgs[i], nil
+		}
 	}
 	for i := range orgs {
 		if orgs[i].Slug == in.Slug {
 			return &orgs[i], nil
 		}
 	}
-	return nil, fmt.Errorf("klock: created organization %q not found on follow-up read: %w", in.Slug, ErrNotFound)
+	return &AdminOrganization{ID: in.Slug, Name: in.Name, Slug: in.Slug}, nil
 }
 
 // GetOrganizationMember looks up a member in an organization by user UUID.
@@ -643,7 +1164,11 @@ func (c *Client) GetOrganizationMemberByID(ctx context.Context, memberID string)
 
 // SetOrganizationMember assigns or updates a manual organization membership.
 func (c *Client) SetOrganizationMember(ctx context.Context, orgID string, in SetMemberInput) (*OrgMember, error) {
-	if err := c.do(ctx, http.MethodPut, "/api/v1/admin/organizations/"+orgID+"/members", in, nil); err != nil {
+	seg, err := pathSegment("organization id", orgID)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.do(ctx, http.MethodPut, "/api/v1/admin/organizations/"+seg+"/members", in, nil); err != nil {
 		return nil, err
 	}
 	return c.GetOrganizationMember(ctx, orgID, in.UserID)
@@ -651,7 +1176,11 @@ func (c *Client) SetOrganizationMember(ctx context.Context, orgID string, in Set
 
 // RemoveOrganizationMember removes an organization membership by member UUID.
 func (c *Client) RemoveOrganizationMember(ctx context.Context, memberID string) error {
-	err := c.do(ctx, http.MethodDelete, "/api/v1/admin/members/"+memberID, nil, nil)
+	seg, err := pathSegment("member id", memberID)
+	if err != nil {
+		return err
+	}
+	err = c.do(ctx, http.MethodDelete, "/api/v1/admin/members/"+seg, nil, nil)
 	if IsNotFound(err) {
 		return nil
 	}
