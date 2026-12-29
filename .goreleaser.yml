@@ -2,7 +2,7 @@ version: 2
 
 before:
   hooks:
-    - go mod tidy
+    - go mod verify
 
 builds:
   - env:
@@ -36,7 +36,8 @@ checksum:
   algorithm: sha256
 
 signs:
-  - artifacts: checksum
+  - id: checksum
+    artifacts: checksum
     args:
       - --batch
       - --local-user
