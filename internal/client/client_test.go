@@ -837,6 +837,23 @@ func TestClientSecurityHardening(t *testing.T) {
 	if attempts429.Load() != 2 {
 		t.Fatalf("expected 2 attempts for 429 retry, got %d", attempts429.Load())
 	}
+
+	// 6. P1-1: Non-idempotent POST must NOT retry on 429 without Idempotency-Key.
+	var post429Attempts atomic.Int32
+	srvPost429 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		post429Attempts.Add(1)
+		w.Header().Set("Retry-After", "0")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"code":"rate_limited","message":"slow down"}`))
+	}))
+	defer srvPost429.Close()
+	cPost429, _ := client.New(client.Config{Endpoint: srvPost429.URL, APIKey: "klk_api_test"})
+	if _, err := cPost429.CreateUser(ctx, client.CreateUserInput{Email: "ratelimit@example.com"}); err == nil {
+		t.Fatal("expected 429 error on POST")
+	}
+	if post429Attempts.Load() != 1 {
+		t.Fatalf("expected POST on 429 not to retry (1 attempt), got %d", post429Attempts.Load())
+	}
 }
 
 func TestClientWebhookDisambiguationAndBrokerMutex(t *testing.T) {
@@ -926,8 +943,8 @@ func TestClientWebhookDisambiguationAndBrokerMutex(t *testing.T) {
 		t.Fatalf("expected only c.example.com remaining, got %v", domains)
 	}
 
-	// 3. CreateWebhook never hijacks an existing ID; GetWebhook/DeleteWebhook fail on ambiguous URL match.
-	var deleteCalled atomic.Int32
+	// 3. CreateWebhook never hijacks an existing ID and returns an explicit error
+	// instead of falling back to a non-UUID URL ID when lookup omits the new webhook.
 	var dupMu sync.Mutex
 	dupHooks := []client.AdminWebhook{
 		{ID: "wh-existing-1", URL: "https://hooks.example/dup", EventTypes: []string{"user.created"}, Status: "active"},
@@ -942,47 +959,23 @@ func TestClientWebhookDisambiguationAndBrokerMutex(t *testing.T) {
 		case r.URL.Path == "/api/v1/admin/webhooks" && r.Method == http.MethodPost:
 			// Simulate eventual consistency where newly created webhook isn't visible yet in ListWebhooks.
 			_ = json.NewEncoder(w).Encode(client.SecretResponse{Secret: "klk_wh_new"})
-		case strings.HasPrefix(r.URL.Path, "/api/v1/admin/webhooks/") && r.Method == http.MethodDelete:
-			deleteCalled.Add(1)
-			w.WriteHeader(http.StatusNoContent)
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	defer dupSrv.Close()
 	dc, _ := client.New(client.Config{Endpoint: dupSrv.URL, APIKey: "klk_api_test"})
-	createdDup, secDup, err := dc.CreateWebhook(ctx, client.WebhookInput{
+	createdDup, _, err := dc.CreateWebhook(ctx, client.WebhookInput{
 		URL:        "https://hooks.example/dup",
 		EventTypes: []string{"user.created"},
 		Status:     "active",
 	})
-	if err != nil || secDup != "klk_wh_new" {
-		t.Fatalf("CreateWebhook failed: wh=%+v sec=%q err=%v", createdDup, secDup, err)
+	if err == nil || createdDup != nil {
+		t.Fatalf("expected CreateWebhook to error when server omits new webhook ID, got wh=%+v err=%v", createdDup, err)
 	}
-	if createdDup.ID == "wh-existing-1" {
-		t.Fatalf("CreateWebhook must never hijack an existing webhook ID, got %+v", createdDup)
-	}
-	if createdDup.ID != "https://hooks.example/dup" {
-		t.Fatalf("expected URL fallback ID, got %q", createdDup.ID)
-	}
-	// Single URL match succeeds.
-	if got, err := dc.GetWebhook(ctx, "https://hooks.example/dup"); err != nil || got.ID != "wh-existing-1" {
-		t.Fatalf("expected unambiguous single URL lookup to succeed, got wh=%+v err=%v", got, err)
-	}
-	// Add a second webhook with the same URL -> GetWebhook and DeleteWebhook must reject ambiguous URL lookup.
-	dupMu.Lock()
-	dupHooks = append(dupHooks, client.AdminWebhook{
-		ID: "wh-existing-2", URL: "https://hooks.example/dup", EventTypes: []string{"user.deleted"}, Status: "active",
-	})
-	dupMu.Unlock()
-	if _, err := dc.GetWebhook(ctx, "https://hooks.example/dup"); err == nil || !strings.Contains(err.Error(), "ambiguous") {
-		t.Fatalf("expected ambiguous lookup error from GetWebhook, got %v", err)
-	}
-	if err := dc.DeleteWebhook(ctx, "https://hooks.example/dup"); err == nil || !strings.Contains(err.Error(), "ambiguous") {
-		t.Fatalf("expected ambiguous lookup error from DeleteWebhook, got %v", err)
-	}
-	if deleteCalled.Load() != 0 {
-		t.Fatalf("expected no DELETE request on ambiguous webhook lookup, got %d", deleteCalled.Load())
+	// GetWebhook must not fall back to URL matching.
+	if _, err := dc.GetWebhook(ctx, "https://hooks.example/dup"); !client.IsNotFound(err) {
+		t.Fatalf("expected GetWebhook by URL (non-ID) to return ErrNotFound, got %v", err)
 	}
 
 	// 4. GetEmailDomain maps 405 to ErrUnsupported and keeps 404 as IsNotFound.
@@ -1006,5 +999,62 @@ func TestClientWebhookDisambiguationAndBrokerMutex(t *testing.T) {
 	}
 	if _, err := domC.GetEmailDomain(ctx, "legacy.example"); !errors.Is(err, client.ErrUnsupported) {
 		t.Fatalf("expected 405 to be ErrUnsupported, got %v", err)
+	}
+}
+
+func TestClientRejectsMissingIDFallbacks(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && (r.URL.Path == "/api/v1/admin/clients" ||
+			r.URL.Path == "/api/v1/admin/roles" ||
+			r.URL.Path == "/api/v1/admin/webhooks" ||
+			r.URL.Path == "/api/v1/admin/api-keys" ||
+			r.URL.Path == "/api/v1/admin/organizations"):
+			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodPost && (r.URL.Path == "/api/v1/admin/clients" ||
+			r.URL.Path == "/api/v1/admin/webhooks" ||
+			r.URL.Path == "/api/v1/admin/api-keys"):
+			_ = json.NewEncoder(w).Encode(client.SecretResponse{Secret: "klk_secret_0123456789"})
+		case r.Method == http.MethodPost && (r.URL.Path == "/api/v1/admin/roles" ||
+			r.URL.Path == "/api/v1/admin/organizations"):
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/admin/users":
+			_ = json.NewEncoder(w).Encode(client.AdminUser{Email: "noid@example.com"})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/admin/saml-apps":
+			_ = json.NewEncoder(w).Encode(client.AdminSAMLApp{Name: "noid"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := client.New(client.Config{Endpoint: srv.URL, APIKey: "klk_api_test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.CreateClient(ctx, client.ClientInput{
+		ClientID: "cid", Name: "app", GrantTypes: []string{"client_credentials"}, RedirectURIs: []string{}, Scopes: []string{"openid"},
+	}); err == nil {
+		t.Fatal("expected CreateClient to error when follow-up list omits ID")
+	}
+	if _, err := c.CreateRole(ctx, client.RoleInput{Name: "r", Permissions: []string{"a.b"}}); err == nil {
+		t.Fatal("expected CreateRole to error when follow-up list omits ID")
+	}
+	if _, _, err := c.CreateWebhook(ctx, client.WebhookInput{URL: "https://hooks.example.com/a", EventTypes: []string{"*"}, Status: "active"}); err == nil {
+		t.Fatal("expected CreateWebhook to error when follow-up list omits ID")
+	}
+	if _, _, err := c.CreateAPIKey(ctx, client.CreateAPIKeyInput{Name: "ci", Scopes: []string{"klock.admin"}}); err == nil {
+		t.Fatal("expected CreateAPIKey to error when follow-up list omits ID")
+	}
+	if _, err := c.CreateOrganization(ctx, client.CreateOrganizationInput{Name: "Acme", Slug: "acme"}); err == nil {
+		t.Fatal("expected CreateOrganization to error when follow-up list omits ID")
+	}
+	if _, err := c.CreateUser(ctx, client.CreateUserInput{Email: "noid@example.com"}); err == nil {
+		t.Fatal("expected CreateUser to error when response omits ID")
+	}
+	if _, err := c.CreateSAMLApp(ctx, client.SAMLAppInput{Name: "noid", EntityID: "urn:sp", ACSURL: "https://sp.example.com/acs"}); err == nil {
+		t.Fatal("expected CreateSAMLApp to error when response omits ID")
 	}
 }

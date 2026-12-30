@@ -225,7 +225,8 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 			return fmt.Errorf("klock: response %s %s exceeds %d bytes", method, path, maxResponseBytes)
 		}
 
-		if shouldRetryStatus(resp.StatusCode, method) && attempt < maxAttempts-1 {
+		hasIdempotencyKey := strings.TrimSpace(req.Header.Get("Idempotency-Key")) != ""
+		if shouldRetryStatus(resp.StatusCode, method, hasIdempotencyKey) && attempt < maxAttempts-1 {
 			if sleepErr := sleepContext(ctx, retryDelay(attempt, resp.Header.Get("Retry-After"))); sleepErr != nil {
 				return sleepErr
 			}
@@ -261,11 +262,10 @@ func retryableMethod(method string) bool {
 	}
 }
 
-func shouldRetryStatus(status int, method string) bool {
-	if status == http.StatusTooManyRequests {
-		return true
-	}
+func shouldRetryStatus(status int, method string, hasIdempotencyKey bool) bool {
 	switch status {
+	case http.StatusTooManyRequests:
+		return retryableMethod(method) || hasIdempotencyKey
 	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 		return retryableMethod(method)
 	default:
