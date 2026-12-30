@@ -21,8 +21,10 @@ import (
 )
 
 var (
-	_ resource.Resource                = (*SecurityPolicyResource)(nil)
-	_ resource.ResourceWithImportState = (*SecurityPolicyResource)(nil)
+	_ resource.Resource                   = (*SecurityPolicyResource)(nil)
+	_ resource.ResourceWithValidateConfig = (*SecurityPolicyResource)(nil)
+	_ resource.ResourceWithModifyPlan     = (*SecurityPolicyResource)(nil)
+	_ resource.ResourceWithImportState    = (*SecurityPolicyResource)(nil)
 )
 
 const securityPolicySingletonID = "tenant-security-policy"
@@ -199,6 +201,36 @@ func (r *SecurityPolicyResource) Configure(_ context.Context, req resource.Confi
 		return
 	}
 	r.client = c
+}
+
+func (r *SecurityPolicyResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var cfg securityPolicyModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	warnWriteOnlySecretWithoutVersion(&resp.Diagnostics, path.Root("bot_secret"), "bot_secret", "bot_secret_version", cfg.BotSecret, cfg.BotSecretVersion)
+	warnWriteOnlySecretWithoutVersion(&resp.Diagnostics, path.Root("pre_token_webhook_secret"), "pre_token_webhook_secret", "pre_token_webhook_secret_version", cfg.PreTokenWebhookSecret, cfg.PreTokenWebhookSecretVersion)
+}
+
+func (r *SecurityPolicyResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+	var plan, state, cfg securityPolicyModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	botTargetChanged := !plan.BotProvider.IsUnknown() && !plan.SiteKey.IsUnknown() &&
+		(!plan.BotProvider.Equal(state.BotProvider) || !plan.SiteKey.Equal(state.SiteKey)) &&
+		plan.BotProvider.ValueString() != ""
+	checkWriteOnlySecretUpdate(&resp.Diagnostics, path.Root("bot_secret"), "bot_secret", "bot_secret_version", cfg.BotSecret, plan.BotSecretVersion, state.BotSecretVersion, botTargetChanged)
+
+	webhookURLChanged := !plan.PreTokenWebhookURL.IsUnknown() && !plan.PreTokenWebhookURL.Equal(state.PreTokenWebhookURL)
+	checkWriteOnlySecretUpdate(&resp.Diagnostics, path.Root("pre_token_webhook_secret"), "pre_token_webhook_secret", "pre_token_webhook_secret_version", cfg.PreTokenWebhookSecret, plan.PreTokenWebhookSecretVersion, state.PreTokenWebhookSecretVersion, webhookURLChanged)
 }
 
 func buildSecurityPolicyInput(ctx context.Context, current *client.SecurityPolicy, m securityPolicyModel, diags *diag.Diagnostics) client.SecurityPolicy {
@@ -395,9 +427,15 @@ func (r *SecurityPolicyResource) Update(ctx context.Context, req resource.Update
 	} else {
 		plan.BotSecret = types.StringNull()
 	}
+	webhookURLCleared := !plan.PreTokenWebhookURL.Equal(state.PreTokenWebhookURL) &&
+		state.PreTokenWebhookURL.ValueString() != "" &&
+		plan.PreTokenWebhookURL.ValueString() == ""
 	webhookURLChanged := !plan.PreTokenWebhookURL.Equal(state.PreTokenWebhookURL) &&
 		plan.PreTokenWebhookURL.ValueString() != ""
-	if webhookVersionChanged || (webhookURLChanged && !cfg.PreTokenWebhookSecret.IsNull() && !cfg.PreTokenWebhookSecret.IsUnknown()) {
+	if webhookURLCleared {
+		// Clear the stored pre-token webhook secret alongside the cleared URL.
+		plan.PreTokenWebhookSecret = types.StringValue("")
+	} else if webhookVersionChanged || (webhookURLChanged && !cfg.PreTokenWebhookSecret.IsNull() && !cfg.PreTokenWebhookSecret.IsUnknown()) {
 		plan.PreTokenWebhookSecret = cfg.PreTokenWebhookSecret
 	} else {
 		plan.PreTokenWebhookSecret = types.StringNull()
@@ -427,6 +465,10 @@ func (r *SecurityPolicyResource) Delete(_ context.Context, _ resource.DeleteRequ
 	)
 }
 
-func (r *SecurityPolicyResource) ImportState(ctx context.Context, _ resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+func (r *SecurityPolicyResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if err := validateSingletonImportID(securityPolicySingletonID, req.ID); err != nil {
+		resp.Diagnostics.AddError("Invalid Import ID", err.Error())
+		return
+	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), securityPolicySingletonID)...)
 }

@@ -200,11 +200,11 @@ func (r *OrganizationMemberResource) Delete(ctx context.Context, req resource.De
 
 func (r *OrganizationMemberResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	if orgID, userID, ok := strings.Cut(req.ID, "/"); ok {
-		if err := validateImportID("organization id", orgID); err != nil {
+		if err := validateImportUUID("organization id", orgID); err != nil {
 			resp.Diagnostics.AddError("Invalid Import ID", err.Error())
 			return
 		}
-		if err := validateImportID("user id", userID); err != nil {
+		if err := validateImportUUID("user id", userID); err != nil {
 			resp.Diagnostics.AddError("Invalid Import ID", err.Error())
 			return
 		}
@@ -212,7 +212,7 @@ func (r *OrganizationMemberResource) ImportState(ctx context.Context, req resour
 		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("user_id"), userID)...)
 		return
 	}
-	if err := validateImportID("member id", req.ID); err != nil {
+	if err := validateImportUUID("member id", req.ID); err != nil {
 		resp.Diagnostics.AddError("Invalid Import ID", err.Error())
 		return
 	}

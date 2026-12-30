@@ -68,6 +68,10 @@ func startMockKlock(t *testing.T) *httptest.Server {
 		st.seq++
 		return fmt.Sprintf("%s-%04d", prefix, st.seq)
 	}
+	nextUUID := func() string {
+		st.seq++
+		return fmt.Sprintf("00000000-0000-7000-8000-%012d", st.seq)
+	}
 	writeJSON := func(w http.ResponseWriter, code int, v any) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(code)
@@ -494,7 +498,7 @@ func startMockKlock(t *testing.T) *httptest.Server {
 		case p == "/api/v1/admin/organizations" && r.Method == http.MethodPost:
 			var in client.CreateOrganizationInput
 			_ = json.NewDecoder(r.Body).Decode(&in)
-			id := nextID("org")
+			id := nextUUID()
 			st.orgs[id] = client.AdminOrganization{ID: id, Name: in.Name, Slug: in.Slug, Members: []client.OrgMember{}}
 			w.WriteHeader(http.StatusNoContent)
 		case strings.HasPrefix(p, "/api/v1/admin/organizations/") && strings.HasSuffix(p, "/members") && r.Method == http.MethodPut:
@@ -511,7 +515,7 @@ func startMockKlock(t *testing.T) *httptest.Server {
 				}
 			}
 			if !updated {
-				org.Members = append(org.Members, client.OrgMember{ID: nextID("mem"), UserID: in.UserID, RoleID: in.RoleID, Source: &src})
+				org.Members = append(org.Members, client.OrgMember{ID: nextUUID(), UserID: in.UserID, RoleID: in.RoleID, Source: &src})
 			}
 			st.orgs[orgID] = org
 			w.WriteHeader(http.StatusNoContent)
@@ -987,12 +991,12 @@ func TestProviderExtendedResourcesLifecycle(t *testing.T) {
 	memType := schemaResp.ResourceSchemas["klock_organization_member"].Block.ValueType().(tftypes.Object)
 	memCfg := nullObj(memType)
 	memCfg["organization_id"] = tftypes.NewValue(tftypes.String, orgID)
-	memCfg["user_id"] = tftypes.NewValue(tftypes.String, "usr-1")
-	memCfg["role_id"] = tftypes.NewValue(tftypes.String, "role-1")
+	memCfg["user_id"] = tftypes.NewValue(tftypes.String, "22222222-2222-2222-2222-222222222221")
+	memCfg["role_id"] = tftypes.NewValue(tftypes.String, "33333333-3333-3333-3333-333333333331")
 	memSt1 := applyCreate("klock_organization_member", memType, memCfg)
-	memCfg["role_id"] = tftypes.NewValue(tftypes.String, "role-2")
+	memCfg["role_id"] = tftypes.NewValue(tftypes.String, "33333333-3333-3333-3333-333333333332")
 	memSt2 := applyUpdate("klock_organization_member", memType, memSt1, memCfg)
-	importAndRead("klock_organization_member", orgID+"/usr-1")
+	importAndRead("klock_organization_member", orgID+"/22222222-2222-2222-2222-222222222221")
 	applyDelete("klock_organization_member", memType, memSt2)
 	applyDelete("klock_organization", orgType, orgSt1)
 
@@ -1373,7 +1377,7 @@ func TestProviderSecurityAndValidationRegressions(t *testing.T) {
 		t.Fatalf("expected all 6 flags in effective_features, got %d", len(effectiveFlags))
 	}
 
-	// 4. klock_domain_verification: Read on ErrUnsupported is non-mutating and broker_slug RequiresReplace.
+	// 4. klock_domain_verification: Read on ErrUnsupported fails refresh without calling POST, and broker_slug RequiresReplace.
 	dvType := schemaResp.ResourceSchemas["klock_domain_verification"].Block.ValueType().(tftypes.Object)
 	dvCfg := nullObj(dvType)
 	dvCfg["domain"] = tftypes.NewValue(tftypes.String, "acme.com")
@@ -1390,7 +1394,9 @@ func TestProviderSecurityAndValidationRegressions(t *testing.T) {
 	dvRead, _ := ps.ReadResource(ctx, &tfprotov6.ReadResourceRequest{
 		TypeName: "klock_domain_verification", CurrentState: dvApply.NewState,
 	})
-	checkDiags(t, dvRead.Diagnostics)
+	if !hasDiagError(dvRead.Diagnostics) {
+		t.Fatalf("expected Read on 405 ErrUnsupported to emit diagnostic error instead of keeping stale state")
+	}
 	mu.Lock()
 	if domainPostCalls != 1 {
 		t.Fatalf("expected Read on ErrUnsupported not to call POST, got %d POST calls", domainPostCalls)
@@ -1950,4 +1956,914 @@ func TestProviderSecurityAndValidationRegressions(t *testing.T) {
 	if !foundGuidance {
 		t.Fatalf("expected clear operator guidance when rotated SCIM token is revoked/not-found, got %+v", stokApply.Diagnostics)
 	}
+}
+
+func TestProviderReviewFindingsRegressions(t *testing.T) {
+	ctx := context.Background()
+
+	var mu sync.Mutex
+	userPatches := []map[string]any{}
+	users := map[string]client.AdminUser{}
+	featPutBodies := []map[string]bool{}
+	featState := map[string]bool{
+		"multiTenancy": true, "enterpriseSSO": true, "accountLinking": false,
+		"mfa": true, "m2m": true, "attackProtection": false,
+	}
+	secPutBodies := []map[string]any{}
+	secState := client.SecurityPolicy{SelfSignup: true, AllowedOrigins: []string{}}
+	notifState := client.NotificationSettings{
+		SMTPTLSMode: "starttls", SMSProvider: "none", Templates: map[string]client.EmailTemplate{},
+	}
+	scimTarget := client.OutboundScimTarget{}
+	brokerPutBodies := []map[string]any{}
+	brokerState := client.Broker{}
+	brokerExists := false
+	oidcClient := client.AdminClient{
+		ID: "cli-rot", ClientID: "rot-app", Name: "Rot", Confidential: true,
+		GrantTypes: []string{"client_credentials"}, RedirectURIs: []string{}, Scopes: []string{"openid"},
+		DefaultScopes: []string{}, PostLogoutRedirectURIs: []string{}, WebOrigins: []string{},
+		AllowedRoles: []string{}, AllowedUserIDs: []string{}, RequirePKCE: true, Enabled: true,
+		AccessPolicy: "everyone", LoginTheme: "klock.v1", LogoutConfirmation: true,
+		BackchannelLogoutSessionRequired: true, TokenEndpointAuthMethod: "client_secret_basic",
+	}
+	webhook := client.AdminWebhook{
+		ID: "wh-rot", URL: "https://hooks.example.com/events", EventTypes: []string{"*"}, Status: "active",
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		p := r.URL.Path
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case p == "/api/v1/admin/users" && r.Method == http.MethodPost:
+			var in client.CreateUserInput
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			meta := map[string]any{"external_tag": "keep-me"}
+			if in.Name != nil && *in.Name != "" {
+				meta["name"] = *in.Name
+			}
+			if in.FirstName != nil && *in.FirstName != "" {
+				meta["firstName"] = *in.FirstName
+			}
+			if in.LastName != nil && *in.LastName != "" {
+				meta["lastName"] = *in.LastName
+			}
+			u := client.AdminUser{
+				ID: "11111111-1111-7000-8000-000000000001", Email: in.Email, EmailVerified: true, Status: "active",
+				PublicMetadata: meta, RoleIDs: []string{},
+			}
+			if in.GenerateSetupLink != nil && *in.GenerateSetupLink {
+				u.SetupURL = "https://auth.test/auth/email/confirm#code=one-time&purpose=password_reset"
+			}
+			users[u.ID] = u
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(u)
+		case strings.HasPrefix(p, "/api/v1/admin/users/") && r.Method == http.MethodGet:
+			id := strings.TrimPrefix(p, "/api/v1/admin/users/")
+			u, ok := users[id]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(u)
+		case strings.HasPrefix(p, "/api/v1/admin/users/") && r.Method == http.MethodPatch:
+			id := strings.TrimPrefix(p, "/api/v1/admin/users/")
+			var raw map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&raw)
+			userPatches = append(userPatches, raw)
+			u := users[id]
+			if pm, ok := raw["publicMetadata"].(map[string]any); ok {
+				u.PublicMetadata = pm
+			}
+			if rids, ok := raw["roleIds"].([]any); ok {
+				out := make([]string, 0, len(rids))
+				for _, v := range rids {
+					if s, ok := v.(string); ok {
+						out = append(out, s)
+					}
+				}
+				u.RoleIDs = out
+			}
+			users[id] = u
+			w.WriteHeader(http.StatusNoContent)
+
+		case p == "/api/v1/admin/domain-verifications" && r.Method == http.MethodPost:
+			var in client.DomainVerificationInput
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			_ = json.NewEncoder(w).Encode(client.DomainVerification{
+				Domain: in.Domain, TxtName: "_klock-verify." + in.Domain, TxtValue: "tok", Verified: true,
+			})
+
+		case p == "/api/v1/admin/features" && r.Method == http.MethodGet:
+			cp := make(map[string]bool, len(featState))
+			for k, v := range featState {
+				cp[k] = v
+			}
+			_ = json.NewEncoder(w).Encode(client.TenantFeatures{Features: cp})
+		case p == "/api/v1/admin/features" && r.Method == http.MethodPut:
+			var in client.TenantFeatures
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			cp := make(map[string]bool, len(in.Features))
+			for k, v := range in.Features {
+				cp[k] = v
+				featState[k] = v
+			}
+			featPutBodies = append(featPutBodies, cp)
+			w.WriteHeader(http.StatusNoContent)
+
+		case p == "/api/v1/admin/security" && r.Method == http.MethodGet:
+			_ = json.NewEncoder(w).Encode(secState)
+		case p == "/api/v1/admin/security" && r.Method == http.MethodPut:
+			var raw map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&raw)
+			secPutBodies = append(secPutBodies, raw)
+			b, _ := json.Marshal(raw)
+			var in client.SecurityPolicy
+			_ = json.Unmarshal(b, &in)
+			in.BotSecret = nil
+			in.PreTokenWebhookSecret = nil
+			secState = in
+			w.WriteHeader(http.StatusNoContent)
+
+		case p == "/api/v1/admin/notifications" && r.Method == http.MethodGet:
+			_ = json.NewEncoder(w).Encode(notifState)
+		case p == "/api/v1/admin/notifications" && r.Method == http.MethodPut:
+			var in client.NotificationSettingsInput
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			notifState = client.NotificationSettings{
+				FromAddress: in.FromAddress, FromName: in.FromName, SMTPHost: in.SMTPHost, SMTPPort: in.SMTPPort,
+				SMTPUsername: in.SMTPUsername, SMTPPasswordConfigured: in.SMTPPassword != nil && *in.SMTPPassword != "",
+				SMTPTLSMode: in.SMTPTLSMode, Templates: in.Templates, SMSProvider: in.SMSProvider,
+				SMSFromNumber: in.SMSFromNumber, SMSTwilioAccountSID: in.SMSTwilioAccountSID,
+				SMSTwilioAuthTokenConfigured: in.SMSTwilioAuthToken != nil && *in.SMSTwilioAuthToken != "",
+				SMSWebhookURL:                in.SMSWebhookURL, SMSWebhookSecretConfigured: in.SMSWebhookSecret != nil && *in.SMSWebhookSecret != "",
+			}
+			w.WriteHeader(http.StatusNoContent)
+
+		case p == "/api/v1/admin/scim/outbound" && r.Method == http.MethodPost:
+			var in client.OutboundScimTargetInput
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			scimTarget = client.OutboundScimTarget{
+				ID: "scim-auth-1", Name: in.Name, BaseURL: in.BaseURL, AuthType: "bearer",
+				Enabled: true, SyncUsers: true, SyncGroups: true,
+				DeprovisionAction: "deactivate", ScopeMode: "all_users", AllowedRoleIDs: []string{},
+			}
+			if in.AuthType != nil {
+				scimTarget.AuthType = *in.AuthType
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(scimTarget)
+		case p == "/api/v1/admin/scim/outbound/scim-auth-1" && r.Method == http.MethodPut:
+			var in client.OutboundScimTargetInput
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			if in.AuthType != nil {
+				scimTarget.AuthType = *in.AuthType
+			}
+			if in.OAuthTokenURL != nil {
+				scimTarget.OAuthTokenURL = *in.OAuthTokenURL
+			}
+			if in.OAuthClientID != nil {
+				scimTarget.OAuthClientID = *in.OAuthClientID
+			}
+			_ = json.NewEncoder(w).Encode(scimTarget)
+
+		case p == "/api/v1/admin/brokers" && r.Method == http.MethodGet:
+			out := []client.Broker{}
+			if brokerExists {
+				out = append(out, brokerState)
+			}
+			_ = json.NewEncoder(w).Encode(out)
+		case p == "/api/v1/admin/brokers/okta" && r.Method == http.MethodPut:
+			var raw map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&raw)
+			brokerPutBodies = append(brokerPutBodies, raw)
+			b, _ := json.Marshal(raw)
+			var in client.Broker
+			_ = json.Unmarshal(b, &in)
+			in.Slug = "okta"
+			in.ClientSecret = nil
+			in.IDPMetadataXML = nil
+			// Preserve existing emailDomains when omitted (nil) just like Klock Core.
+			if in.EmailDomains == nil && brokerExists {
+				in.EmailDomains = brokerState.EmailDomains
+			}
+			brokerState = in
+			brokerExists = true
+			w.WriteHeader(http.StatusNoContent)
+
+		case p == "/api/v1/admin/clients" && r.Method == http.MethodGet:
+			_ = json.NewEncoder(w).Encode([]client.AdminClient{oidcClient})
+		case p == "/api/v1/admin/clients/cli-rot" && r.Method == http.MethodPut:
+			var in client.ClientInput
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			oidcClient.Name = in.Name
+			w.WriteHeader(http.StatusNoContent)
+		case p == "/api/v1/admin/clients/cli-rot/rotate" && r.Method == http.MethodPost:
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_ = json.NewEncoder(w).Encode(client.APIError{Code: "timeout", Message: "rotation timed out"})
+
+		case p == "/api/v1/admin/webhooks" && r.Method == http.MethodGet:
+			_ = json.NewEncoder(w).Encode([]client.AdminWebhook{webhook})
+		case p == "/api/v1/admin/webhooks/wh-rot" && r.Method == http.MethodPut:
+			var in client.WebhookInput
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			webhook.Status = in.Status
+			w.WriteHeader(http.StatusNoContent)
+		case p == "/api/v1/admin/webhooks/wh-rot/rotate" && r.Method == http.MethodPost:
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_ = json.NewEncoder(w).Encode(client.APIError{Code: "timeout", Message: "rotation timed out"})
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ps, err := providerserver.NewProtocol6WithError(provider.New("test")())()
+	if err != nil {
+		t.Fatal(err)
+	}
+	schemaResp, err := ps.GetProviderSchema(ctx, &tfprotov6.GetProviderSchemaRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	provType := schemaResp.Provider.Block.ValueType().(tftypes.Object)
+	cfgResp, err := ps.ConfigureProvider(ctx, &tfprotov6.ConfigureProviderRequest{
+		Config: dynamicVal(t, provType, map[string]tftypes.Value{
+			"endpoint": tftypes.NewValue(tftypes.String, srv.URL),
+			"api_key":  tftypes.NewValue(tftypes.String, "klk_api_test"),
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkDiags(t, cfgResp.Diagnostics)
+
+	nullObj := func(ot tftypes.Object) map[string]tftypes.Value {
+		m := make(map[string]tftypes.Value, len(ot.AttributeTypes))
+		for k, at := range ot.AttributeTypes {
+			m[k] = tftypes.NewValue(at, nil)
+		}
+		return m
+	}
+	hasErr := func(diags []*tfprotov6.Diagnostic) bool {
+		for _, d := range diags {
+			if d.Severity == tfprotov6.DiagnosticSeverityError {
+				return true
+			}
+		}
+		return false
+	}
+	hasWarn := func(diags []*tfprotov6.Diagnostic, substr string) bool {
+		for _, d := range diags {
+			if d.Severity == tfprotov6.DiagnosticSeverityWarning && (substr == "" || strings.Contains(d.Summary+" "+d.Detail, substr)) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. P1-2, P1-3, P3-12, P3-19: klock_user null name preservation, setup_url clearing, non-clobbering partial PATCH.
+	usrType := schemaResp.ResourceSchemas["klock_user"].Block.ValueType().(tftypes.Object)
+	usrCfg := nullObj(usrType)
+	usrCfg["email"] = tftypes.NewValue(tftypes.String, "bob@acme.com")
+	usrCfg["generate_setup_link"] = tftypes.NewValue(tftypes.Bool, true)
+	usrNull := dynamicVal(t, usrType, nil)
+	usrP1, _ := ps.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+		TypeName: "klock_user", PriorState: usrNull,
+		ProposedNewState: dynamicVal(t, usrType, usrCfg), Config: dynamicVal(t, usrType, usrCfg),
+	})
+	checkDiags(t, usrP1.Diagnostics)
+	usrA1, _ := ps.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+		TypeName: "klock_user", PriorState: usrNull,
+		PlannedState: usrP1.PlannedState, Config: dynamicVal(t, usrType, usrCfg),
+	})
+	checkDiags(t, usrA1.Diagnostics)
+	usrSt1 := decodeObj(t, usrA1.NewState, usrType)
+	if !usrSt1["name"].IsNull() {
+		t.Fatalf("P3-12: expected null name when metadata lacks name, got %v", usrSt1["name"])
+	}
+	if usrSt1["setup_url"].IsNull() {
+		t.Fatalf("expected non-null setup_url right after create")
+	}
+
+	// Read clears setup_url and keeps null name.
+	usrRead, _ := ps.ReadResource(ctx, &tfprotov6.ReadResourceRequest{
+		TypeName: "klock_user", CurrentState: usrA1.NewState,
+	})
+	checkDiags(t, usrRead.Diagnostics)
+	usrReadObj := decodeObj(t, usrRead.NewState, usrType)
+	if !usrReadObj["setup_url"].IsNull() {
+		t.Fatalf("P3-19: expected setup_url to be cleared on Read, got %v", usrReadObj["setup_url"])
+	}
+	if !usrReadObj["name"].IsNull() {
+		t.Fatalf("P3-12: expected null name preserved on Read, got %v", usrReadObj["name"])
+	}
+
+	// Update directly from usrA1 (where setup_url is still non-null) with no other changes: clears setup_url without sending PATCH.
+	usrPNoop, _ := ps.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+		TypeName: "klock_user", PriorState: usrA1.NewState,
+		ProposedNewState: dynamicVal(t, usrType, usrCfg), Config: dynamicVal(t, usrType, usrCfg),
+	})
+	checkDiags(t, usrPNoop.Diagnostics)
+	usrANoop, _ := ps.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+		TypeName: "klock_user", PriorState: usrA1.NewState,
+		PlannedState: usrPNoop.PlannedState, Config: dynamicVal(t, usrType, usrCfg),
+	})
+	checkDiags(t, usrANoop.Diagnostics)
+	if !decodeObj(t, usrANoop.NewState, usrType)["setup_url"].IsNull() {
+		t.Fatalf("P3-19: expected setup_url cleared on Update")
+	}
+	mu.Lock()
+	if len(userPatches) != 0 {
+		t.Fatalf("P3-19: expected 0 PATCH requests when only setup_url cleared, got %d", len(userPatches))
+	}
+	mu.Unlock()
+
+	// Role-only Update must NOT send publicMetadata (P1-3).
+	usrCfg["role_ids"] = tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, []tftypes.Value{
+		tftypes.NewValue(tftypes.String, "22222222-2222-2222-2222-222222222222"),
+	})
+	usrPRole, _ := ps.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+		TypeName: "klock_user", PriorState: usrANoop.NewState,
+		ProposedNewState: dynamicVal(t, usrType, usrCfg), Config: dynamicVal(t, usrType, usrCfg),
+	})
+	usrARole, _ := ps.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+		TypeName: "klock_user", PriorState: usrANoop.NewState,
+		PlannedState: usrPRole.PlannedState, Config: dynamicVal(t, usrType, usrCfg),
+	})
+	checkDiags(t, usrARole.Diagnostics)
+	mu.Lock()
+	if len(userPatches) != 1 {
+		t.Fatalf("expected 1 PATCH for role_ids update, got %d", len(userPatches))
+	}
+	if _, hasPM := userPatches[0]["publicMetadata"]; hasPM {
+		t.Fatalf("P1-3: role-only update must not send publicMetadata, got %+v", userPatches[0])
+	}
+	// Simulate concurrent server-side edit to publicMetadata["lastName"] and unmanaged key.
+	uCur := users["11111111-1111-7000-8000-000000000001"]
+	uCur.PublicMetadata["lastName"] = "ConcurrentLast"
+	uCur.PublicMetadata["concurrent_key"] = "v1"
+	users["11111111-1111-7000-8000-000000000001"] = uCur
+	mu.Unlock()
+
+	// Update only first_name -> must preserve concurrent_key and ConcurrentLast (P1-2/P1-3).
+	usrCfg["first_name"] = tftypes.NewValue(tftypes.String, "Bob")
+	usrPFirst, _ := ps.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+		TypeName: "klock_user", PriorState: usrARole.NewState,
+		ProposedNewState: dynamicVal(t, usrType, usrCfg), Config: dynamicVal(t, usrType, usrCfg),
+	})
+	// Keep last_name unchanged in plan; Update must not overwrite server's ConcurrentLast.
+	usrAFirst, _ := ps.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+		TypeName: "klock_user", PriorState: usrARole.NewState,
+		PlannedState: usrPFirst.PlannedState, Config: dynamicVal(t, usrType, usrCfg),
+	})
+	checkDiags(t, usrAFirst.Diagnostics)
+	mu.Lock()
+	pm := users["11111111-1111-7000-8000-000000000001"].PublicMetadata
+	if pm["firstName"] != "Bob" || pm["lastName"] != "ConcurrentLast" || pm["concurrent_key"] != "v1" || pm["external_tag"] != "keep-me" {
+		t.Fatalf("P1-3: expected only changed key firstName updated while preserving others, got %+v", pm)
+	}
+	mu.Unlock()
+
+	// 2. P1-4: klock_domain_verification Delete emits warning when broker_slug is unset.
+	dvType := schemaResp.ResourceSchemas["klock_domain_verification"].Block.ValueType().(tftypes.Object)
+	dvCfg := nullObj(dvType)
+	dvCfg["domain"] = tftypes.NewValue(tftypes.String, "warn.example.com")
+	dvNull := dynamicVal(t, dvType, nil)
+	dvP1, _ := ps.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+		TypeName: "klock_domain_verification", PriorState: dvNull,
+		ProposedNewState: dynamicVal(t, dvType, dvCfg), Config: dynamicVal(t, dvType, dvCfg),
+	})
+	dvA1, _ := ps.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+		TypeName: "klock_domain_verification", PriorState: dvNull,
+		PlannedState: dvP1.PlannedState, Config: dynamicVal(t, dvType, dvCfg),
+	})
+	checkDiags(t, dvA1.Diagnostics)
+	dvDel, _ := ps.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+		TypeName: "klock_domain_verification", PriorState: dvA1.NewState,
+		PlannedState: dvNull, Config: dvNull,
+	})
+	checkDiags(t, dvDel.Diagnostics)
+	if !hasWarn(dvDel.Diagnostics, "DNS") {
+		t.Fatalf("P1-4: expected warning diagnostic on Delete when broker_slug is unset, got %+v", dvDel.Diagnostics)
+	}
+
+	// 3. P2-6: One-time output secret attributes document encrypted state backend requirement.
+	for _, tc := range []struct {
+		res  string
+		attr string
+	}{
+		{"klock_oidc_client", "client_secret"},
+		{"klock_webhook", "signing_secret"},
+		{"klock_api_key", "secret"},
+		{"klock_scim_token", "secret"},
+	} {
+		found := false
+		for _, a := range schemaResp.ResourceSchemas[tc.res].Block.Attributes {
+			if a.Name == tc.attr {
+				found = true
+				if !strings.Contains(strings.ToLower(a.Description), "encrypted") {
+					t.Fatalf("P2-6: expected %s.%s description to mention encrypted state backend, got %q", tc.res, tc.attr, a.Description)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("attribute %s.%s not found", tc.res, tc.attr)
+		}
+	}
+
+	// 4. P2-7: klock_notification_settings changing sms_twilio_account_sid requires new auth token & version bump.
+	notType := schemaResp.ResourceSchemas["klock_notification_settings"].Block.ValueType().(tftypes.Object)
+	notCfg := nullObj(notType)
+	notCfg["sms_provider"] = tftypes.NewValue(tftypes.String, "twilio")
+	notCfg["sms_from_number"] = tftypes.NewValue(tftypes.String, "+15551234567")
+	notCfg["sms_twilio_account_sid"] = tftypes.NewValue(tftypes.String, "AC111")
+	notCfg["sms_twilio_auth_token"] = tftypes.NewValue(tftypes.String, "tok-1")
+	notCfg["sms_twilio_auth_token_version"] = tftypes.NewValue(tftypes.Number, 1)
+	notNull := dynamicVal(t, notType, nil)
+	notP1, _ := ps.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+		TypeName: "klock_notification_settings", PriorState: notNull,
+		ProposedNewState: dynamicVal(t, notType, notCfg), Config: dynamicVal(t, notType, notCfg),
+	})
+	notA1, _ := ps.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+		TypeName: "klock_notification_settings", PriorState: notNull,
+		PlannedState: notP1.PlannedState, Config: dynamicVal(t, notType, notCfg),
+	})
+	checkDiags(t, notA1.Diagnostics)
+
+	// Change SID without bumping version -> must fail in ModifyPlan and Update.
+	notCfg["sms_twilio_account_sid"] = tftypes.NewValue(tftypes.String, "AC222")
+	notPBad, _ := ps.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+		TypeName: "klock_notification_settings", PriorState: notA1.NewState,
+		ProposedNewState: dynamicVal(t, notType, notCfg), Config: dynamicVal(t, notType, notCfg),
+	})
+	if !hasErr(notPBad.Diagnostics) {
+		t.Fatalf("P2-7: expected Plan error when sms_twilio_account_sid changes without version bump")
+	}
+	notABad, _ := ps.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+		TypeName: "klock_notification_settings", PriorState: notA1.NewState,
+		PlannedState: notPBad.PlannedState, Config: dynamicVal(t, notType, notCfg),
+	})
+	if !hasErr(notABad.Diagnostics) {
+		t.Fatalf("P2-7: expected Update error when sms_twilio_account_sid changes without version bump")
+	}
+	// Bump version and provide new token -> succeeds.
+	notCfg["sms_twilio_auth_token"] = tftypes.NewValue(tftypes.String, "tok-2")
+	notCfg["sms_twilio_auth_token_version"] = tftypes.NewValue(tftypes.Number, 2)
+	notPOk, _ := ps.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+		TypeName: "klock_notification_settings", PriorState: notA1.NewState,
+		ProposedNewState: dynamicVal(t, notType, notCfg), Config: dynamicVal(t, notType, notCfg),
+	})
+	checkDiags(t, notPOk.Diagnostics)
+	notAOk, _ := ps.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+		TypeName: "klock_notification_settings", PriorState: notA1.NewState,
+		PlannedState: notPOk.PlannedState, Config: dynamicVal(t, notType, notCfg),
+	})
+	checkDiags(t, notAOk.Diagnostics)
+
+	// 5. P2-8, P3-15, P3-20: klock_tenant_features aligned Create/Update merge + singleton ImportState validation & filtered import.
+	featType := schemaResp.ResourceSchemas["klock_tenant_features"].Block.ValueType().(tftypes.Object)
+	featCfg := nullObj(featType)
+	featCfg["features"] = tftypes.NewValue(tftypes.Map{ElementType: tftypes.Bool}, map[string]tftypes.Value{
+		"accountLinking": tftypes.NewValue(tftypes.Bool, true),
+	})
+	featNull := dynamicVal(t, featType, nil)
+	featP1, _ := ps.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+		TypeName: "klock_tenant_features", PriorState: featNull,
+		ProposedNewState: dynamicVal(t, featType, featCfg), Config: dynamicVal(t, featType, featCfg),
+	})
+	featA1, _ := ps.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+		TypeName: "klock_tenant_features", PriorState: featNull,
+		PlannedState: featP1.PlannedState, Config: dynamicVal(t, featType, featCfg),
+	})
+	checkDiags(t, featA1.Diagnostics)
+	mu.Lock()
+	if len(featPutBodies) != 1 || len(featPutBodies[0]) != 6 || !featPutBodies[0]["multiTenancy"] || !featPutBodies[0]["accountLinking"] {
+		t.Fatalf("P3-20: expected Create to merge with existing server flags like Update, got %+v", featPutBodies)
+	}
+	mu.Unlock()
+
+	// Filtered import imports only specified key (no spurious 6-key diff).
+	featImpFilt, _ := ps.ImportResourceState(ctx, &tfprotov6.ImportResourceStateRequest{
+		TypeName: "klock_tenant_features", ID: "tenant-features:mfa",
+	})
+	checkDiags(t, featImpFilt.Diagnostics)
+	featImpRead, _ := ps.ReadResource(ctx, &tfprotov6.ReadResourceRequest{
+		TypeName: "klock_tenant_features", CurrentState: featImpFilt.ImportedResources[0].State,
+	})
+	checkDiags(t, featImpRead.Diagnostics)
+	var impFeatMap map[string]tftypes.Value
+	_ = decodeObj(t, featImpRead.NewState, featType)["features"].As(&impFeatMap)
+	if len(impFeatMap) != 1 {
+		t.Fatalf("P2-8: expected filtered import to populate only 1 key, got %+v", impFeatMap)
+	}
+	// Singleton import validation accepts "default"/"tenant" and rejects invalid IDs (P3-15).
+	for _, singleton := range []string{"klock_tenant_features", "klock_security_policy", "klock_notification_settings"} {
+		for _, okID := range []string{"default", "tenant"} {
+			r, _ := ps.ImportResourceState(ctx, &tfprotov6.ImportResourceStateRequest{TypeName: singleton, ID: okID})
+			checkDiags(t, r.Diagnostics)
+		}
+		badR, _ := ps.ImportResourceState(ctx, &tfprotov6.ImportResourceStateRequest{TypeName: singleton, ID: "invalid-singleton-id"})
+		if !hasErr(badR.Diagnostics) {
+			t.Fatalf("P3-15: expected %s ImportState to reject invalid ID", singleton)
+		}
+	}
+	badFeatFilt, _ := ps.ImportResourceState(ctx, &tfprotov6.ImportResourceStateRequest{
+		TypeName: "klock_tenant_features", ID: "tenant-features:unknownKey",
+	})
+	if !hasErr(badFeatFilt.Diagnostics) {
+		t.Fatalf("P2-8: expected filtered import with unknown key to fail")
+	}
+
+	// 6. P2-9: Write-only secret warnings in ValidateConfig (omitted *_version) and ModifyPlan (unchanged *_version).
+	brkType := schemaResp.ResourceSchemas["klock_broker"].Block.ValueType().(tftypes.Object)
+	brkWarnCfg := nullObj(brkType)
+	brkWarnCfg["slug"] = tftypes.NewValue(tftypes.String, "okta")
+	brkWarnCfg["protocol"] = tftypes.NewValue(tftypes.String, "oidc")
+	brkWarnCfg["client_id"] = tftypes.NewValue(tftypes.String, "cid")
+	brkWarnCfg["client_secret"] = tftypes.NewValue(tftypes.String, "sec-1")
+	brkValResp, _ := ps.ValidateResourceConfig(ctx, &tfprotov6.ValidateResourceConfigRequest{
+		TypeName: "klock_broker", Config: dynamicVal(t, brkType, brkWarnCfg),
+	})
+	if !hasWarn(brkValResp.Diagnostics, "client_secret_version") {
+		t.Fatalf("P2-9: expected ValidateConfig warning when client_secret set without client_secret_version, got %+v", brkValResp.Diagnostics)
+	}
+
+	// 7. P2-10: OIDC client and webhook rotation failure re-reads state and emits remediation guidance.
+	oidcType := schemaResp.ResourceSchemas["klock_oidc_client"].Block.ValueType().(tftypes.Object)
+	oidcPrior := nullObj(oidcType)
+	oidcPrior["id"] = tftypes.NewValue(tftypes.String, "cli-rot")
+	oidcPrior["client_id"] = tftypes.NewValue(tftypes.String, "rot-app")
+	oidcPrior["name"] = tftypes.NewValue(tftypes.String, "Rot")
+	oidcPrior["confidential"] = tftypes.NewValue(tftypes.Bool, true)
+	oidcPrior["grant_types"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "client_credentials")})
+	oidcPrior["redirect_uris"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{})
+	oidcPrior["scopes"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "openid")})
+	oidcPrior["secret_version"] = tftypes.NewValue(tftypes.Number, 1)
+	oidcPrior["client_secret"] = tftypes.NewValue(tftypes.String, "old-sec")
+	oidcPriorRead, _ := ps.ReadResource(ctx, &tfprotov6.ReadResourceRequest{
+		TypeName: "klock_oidc_client", CurrentState: dynamicVal(t, oidcType, oidcPrior),
+	})
+	checkDiags(t, oidcPriorRead.Diagnostics)
+	oidcNewCfg := nullObj(oidcType)
+	oidcNewCfg["client_id"] = tftypes.NewValue(tftypes.String, "rot-app")
+	oidcNewCfg["name"] = tftypes.NewValue(tftypes.String, "Rot Updated")
+	oidcNewCfg["confidential"] = tftypes.NewValue(tftypes.Bool, true)
+	oidcNewCfg["grant_types"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "client_credentials")})
+	oidcNewCfg["redirect_uris"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{})
+	oidcNewCfg["scopes"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "openid")})
+	oidcNewCfg["secret_version"] = tftypes.NewValue(tftypes.Number, 2)
+	oidcRotPlan, _ := ps.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+		TypeName: "klock_oidc_client", PriorState: oidcPriorRead.NewState,
+		ProposedNewState: dynamicVal(t, oidcType, oidcNewCfg), Config: dynamicVal(t, oidcType, oidcNewCfg),
+	})
+	oidcRotApply, _ := ps.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+		TypeName: "klock_oidc_client", PriorState: oidcPriorRead.NewState,
+		PlannedState: oidcRotPlan.PlannedState, Config: dynamicVal(t, oidcType, oidcNewCfg),
+	})
+	foundOIDCGuidance := false
+	for _, d := range oidcRotApply.Diagnostics {
+		if d.Severity == tfprotov6.DiagnosticSeverityError && strings.Contains(d.Detail, "secret_version incremented") {
+			foundOIDCGuidance = true
+		}
+	}
+	if !foundOIDCGuidance {
+		t.Fatalf("P2-10: expected OIDC rotation remediation guidance, got %+v", oidcRotApply.Diagnostics)
+	}
+
+	whType := schemaResp.ResourceSchemas["klock_webhook"].Block.ValueType().(tftypes.Object)
+	whPrior := nullObj(whType)
+	whPrior["id"] = tftypes.NewValue(tftypes.String, "wh-rot")
+	whPrior["url"] = tftypes.NewValue(tftypes.String, "https://hooks.example.com/events")
+	whPrior["event_types"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "*")})
+	whPrior["status"] = tftypes.NewValue(tftypes.String, "active")
+	whPrior["secret_version"] = tftypes.NewValue(tftypes.Number, 1)
+	whPrior["signing_secret"] = tftypes.NewValue(tftypes.String, "klk_wh_old")
+	whNewCfg := nullObj(whType)
+	whNewCfg["url"] = tftypes.NewValue(tftypes.String, "https://hooks.example.com/events")
+	whNewCfg["event_types"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "*")})
+	whNewCfg["status"] = tftypes.NewValue(tftypes.String, "disabled")
+	whNewCfg["secret_version"] = tftypes.NewValue(tftypes.Number, 2)
+	whRotPlan, _ := ps.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+		TypeName: "klock_webhook", PriorState: dynamicVal(t, whType, whPrior),
+		ProposedNewState: dynamicVal(t, whType, whNewCfg), Config: dynamicVal(t, whType, whNewCfg),
+	})
+	whRotApply, _ := ps.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+		TypeName: "klock_webhook", PriorState: dynamicVal(t, whType, whPrior),
+		PlannedState: whRotPlan.PlannedState, Config: dynamicVal(t, whType, whNewCfg),
+	})
+	foundWHGuidance := false
+	for _, d := range whRotApply.Diagnostics {
+		if d.Severity == tfprotov6.DiagnosticSeverityError && strings.Contains(d.Detail, "secret_version incremented") {
+			foundWHGuidance = true
+		}
+	}
+	if !foundWHGuidance {
+		t.Fatalf("P2-10: expected webhook rotation remediation guidance, got %+v", whRotApply.Diagnostics)
+	}
+
+	// 8. P2-11: klock_scim_outbound_target validates oauth2_client_credentials and requires new secret+version bump on auth_type switch.
+	scimType := schemaResp.ResourceSchemas["klock_scim_outbound_target"].Block.ValueType().(tftypes.Object)
+	scimOAuthBad := nullObj(scimType)
+	scimOAuthBad["name"] = tftypes.NewValue(tftypes.String, "SCIM")
+	scimOAuthBad["base_url"] = tftypes.NewValue(tftypes.String, "https://scim.example.com/v2")
+	scimOAuthBad["auth_type"] = tftypes.NewValue(tftypes.String, "oauth2_client_credentials")
+	scimValBad, _ := ps.ValidateResourceConfig(ctx, &tfprotov6.ValidateResourceConfigRequest{
+		TypeName: "klock_scim_outbound_target", Config: dynamicVal(t, scimType, scimOAuthBad),
+	})
+	if !hasErr(scimValBad.Diagnostics) {
+		t.Fatalf("P2-11: expected oauth2_client_credentials without token URL / client ID to fail ValidateConfig")
+	}
+
+	scimCfg := nullObj(scimType)
+	scimCfg["name"] = tftypes.NewValue(tftypes.String, "SCIM")
+	scimCfg["base_url"] = tftypes.NewValue(tftypes.String, "https://scim.example.com/v2")
+	scimCfg["auth_type"] = tftypes.NewValue(tftypes.String, "bearer")
+	scimCfg["secret"] = tftypes.NewValue(tftypes.String, "bearer-tok")
+	scimCfg["secret_version"] = tftypes.NewValue(tftypes.Number, 1)
+	scimNull := dynamicVal(t, scimType, nil)
+	scimP1, _ := ps.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+		TypeName: "klock_scim_outbound_target", PriorState: scimNull,
+		ProposedNewState: dynamicVal(t, scimType, scimCfg), Config: dynamicVal(t, scimType, scimCfg),
+	})
+	scimA1, _ := ps.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+		TypeName: "klock_scim_outbound_target", PriorState: scimNull,
+		PlannedState: scimP1.PlannedState, Config: dynamicVal(t, scimType, scimCfg),
+	})
+	checkDiags(t, scimA1.Diagnostics)
+
+	// Switch to oauth2_client_credentials without bumping secret_version -> error!
+	scimCfg["auth_type"] = tftypes.NewValue(tftypes.String, "oauth2_client_credentials")
+	scimCfg["oauth_token_url"] = tftypes.NewValue(tftypes.String, "https://idp.example.com/oauth/token")
+	scimCfg["oauth_client_id"] = tftypes.NewValue(tftypes.String, "cid-1")
+	scimPSwitchBad, _ := ps.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+		TypeName: "klock_scim_outbound_target", PriorState: scimA1.NewState,
+		ProposedNewState: dynamicVal(t, scimType, scimCfg), Config: dynamicVal(t, scimType, scimCfg),
+	})
+	if !hasErr(scimPSwitchBad.Diagnostics) {
+		t.Fatalf("P2-11: expected Plan error when switching auth_type to oauth2_client_credentials without version bump")
+	}
+	scimCfg["secret"] = tftypes.NewValue(tftypes.String, "oauth-client-secret")
+	scimCfg["secret_version"] = tftypes.NewValue(tftypes.Number, 2)
+	scimPSwitchOk, _ := ps.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+		TypeName: "klock_scim_outbound_target", PriorState: scimA1.NewState,
+		ProposedNewState: dynamicVal(t, scimType, scimCfg), Config: dynamicVal(t, scimType, scimCfg),
+	})
+	checkDiags(t, scimPSwitchOk.Diagnostics)
+	scimASwitchOk, _ := ps.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+		TypeName: "klock_scim_outbound_target", PriorState: scimA1.NewState,
+		PlannedState: scimPSwitchOk.PlannedState, Config: dynamicVal(t, scimType, scimCfg),
+	})
+	checkDiags(t, scimASwitchOk.Diagnostics)
+
+	// 9. P3-13 & P3-14: Plan-time validators (query string rejection, jwks_json, jwks_uri, redirect_uris, launch_url, logo_url, event_types, permissions, scopes).
+	whQuery := nullObj(whType)
+	whQuery["url"] = tftypes.NewValue(tftypes.String, "https://hooks.example.com/events?token=1")
+	whQuery["event_types"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "*")})
+	if vr, _ := ps.ValidateResourceConfig(ctx, &tfprotov6.ValidateResourceConfigRequest{
+		TypeName: "klock_webhook", Config: dynamicVal(t, whType, whQuery),
+	}); !hasErr(vr.Diagnostics) {
+		t.Fatalf("P3-13: expected query string in HTTPS URL to fail validation")
+	}
+
+	// Webhook event_types validation.
+	for _, badEv := range [][]tftypes.Value{
+		{tftypes.NewValue(tftypes.String, "*"), tftypes.NewValue(tftypes.String, "user.created")},
+		{tftypes.NewValue(tftypes.String, "User.Created")},
+		{tftypes.NewValue(tftypes.String, "user.created"), tftypes.NewValue(tftypes.String, "user.created")},
+	} {
+		whEv := nullObj(whType)
+		whEv["url"] = tftypes.NewValue(tftypes.String, "https://hooks.example.com/events")
+		whEv["event_types"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, badEv)
+		if vr, _ := ps.ValidateResourceConfig(ctx, &tfprotov6.ValidateResourceConfigRequest{
+			TypeName: "klock_webhook", Config: dynamicVal(t, whType, whEv),
+		}); !hasErr(vr.Diagnostics) {
+			t.Fatalf("P3-14: expected invalid event_types %v to fail validation", badEv)
+		}
+	}
+
+	// OIDC client jwks_json, jwks_uri, redirect_uris, scopes, private_key_jwt.
+	oidcBase := func() map[string]tftypes.Value {
+		m := nullObj(oidcType)
+		m["client_id"] = tftypes.NewValue(tftypes.String, "app1")
+		m["name"] = tftypes.NewValue(tftypes.String, "App 1")
+		m["confidential"] = tftypes.NewValue(tftypes.Bool, true)
+		m["grant_types"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "authorization_code")})
+		m["redirect_uris"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "https://app.example.com/cb")})
+		m["scopes"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "openid")})
+		return m
+	}
+	// Valid public JWKS succeeds.
+	mValidJWKS := oidcBase()
+	mValidJWKS["token_endpoint_auth_method"] = tftypes.NewValue(tftypes.String, "private_key_jwt")
+	mValidJWKS["jwks_json"] = tftypes.NewValue(tftypes.String, `{"keys":[{"kty":"OKP","crv":"Ed25519","x":"abc"}]}`)
+	if vr, _ := ps.ValidateResourceConfig(ctx, &tfprotov6.ValidateResourceConfigRequest{
+		TypeName: "klock_oidc_client", Config: dynamicVal(t, oidcType, mValidJWKS),
+	}); hasErr(vr.Diagnostics) {
+		t.Fatalf("P3-14: expected valid public jwks_json to pass, got %+v", vr.Diagnostics)
+	}
+	// Private key in jwks_json fails.
+	mPrivJWKS := oidcBase()
+	mPrivJWKS["jwks_json"] = tftypes.NewValue(tftypes.String, `{"keys":[{"kty":"OKP","crv":"Ed25519","x":"abc","d":"priv"}]}`)
+	if vr, _ := ps.ValidateResourceConfig(ctx, &tfprotov6.ValidateResourceConfigRequest{
+		TypeName: "klock_oidc_client", Config: dynamicVal(t, oidcType, mPrivJWKS),
+	}); !hasErr(vr.Diagnostics) {
+		t.Fatalf("P3-14: expected private key in jwks_json to fail validation")
+	}
+	// Invalid jwks_uri fails.
+	mBadJWKSURI := oidcBase()
+	mBadJWKSURI["jwks_uri"] = tftypes.NewValue(tftypes.String, "http://public.example.com/jwks.json")
+	if vr, _ := ps.ValidateResourceConfig(ctx, &tfprotov6.ValidateResourceConfigRequest{
+		TypeName: "klock_oidc_client", Config: dynamicVal(t, oidcType, mBadJWKSURI),
+	}); !hasErr(vr.Diagnostics) {
+		t.Fatalf("P3-14: expected non-HTTPS jwks_uri to fail validation")
+	}
+	// private_key_jwt without jwks_uri or jwks_json fails.
+	mNoJWKS := oidcBase()
+	mNoJWKS["token_endpoint_auth_method"] = tftypes.NewValue(tftypes.String, "private_key_jwt")
+	if vr, _ := ps.ValidateResourceConfig(ctx, &tfprotov6.ValidateResourceConfigRequest{
+		TypeName: "klock_oidc_client", Config: dynamicVal(t, oidcType, mNoJWKS),
+	}); !hasErr(vr.Diagnostics) {
+		t.Fatalf("P3-14: expected private_key_jwt without JWKS to fail validation")
+	}
+	// Bad redirect_uri (wildcard / reserved query param) fails.
+	for _, badURI := range []string{"https://app.example.com/*", "https://app.example.com/cb?code=1", "http://app.example.com/cb"} {
+		mBadRedir := oidcBase()
+		mBadRedir["redirect_uris"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, badURI)})
+		if vr, _ := ps.ValidateResourceConfig(ctx, &tfprotov6.ValidateResourceConfigRequest{
+			TypeName: "klock_oidc_client", Config: dynamicVal(t, oidcType, mBadRedir),
+		}); !hasErr(vr.Diagnostics) {
+			t.Fatalf("P3-14: expected invalid redirect_uri %q to fail validation", badURI)
+		}
+	}
+	// Scope with whitespace fails.
+	mBadScope := oidcBase()
+	mBadScope["scopes"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "open id")})
+	if vr, _ := ps.ValidateResourceConfig(ctx, &tfprotov6.ValidateResourceConfigRequest{
+		TypeName: "klock_oidc_client", Config: dynamicVal(t, oidcType, mBadScope),
+	}); !hasErr(vr.Diagnostics) {
+		t.Fatalf("P3-14: expected scope with whitespace to fail validation")
+	}
+
+	// SAML launch_url & logo_url validation.
+	samlType := schemaResp.ResourceSchemas["klock_saml_app"].Block.ValueType().(tftypes.Object)
+	samlBase := func() map[string]tftypes.Value {
+		m := nullObj(samlType)
+		m["name"] = tftypes.NewValue(tftypes.String, "App")
+		m["entity_id"] = tftypes.NewValue(tftypes.String, "urn:sp:1")
+		m["acs_url"] = tftypes.NewValue(tftypes.String, "https://sp.example.com/acs")
+		return m
+	}
+	mBadLaunch := samlBase()
+	mBadLaunch["launch_url"] = tftypes.NewValue(tftypes.String, "http://sp.example.com/start")
+	if vr, _ := ps.ValidateResourceConfig(ctx, &tfprotov6.ValidateResourceConfigRequest{
+		TypeName: "klock_saml_app", Config: dynamicVal(t, samlType, mBadLaunch),
+	}); !hasErr(vr.Diagnostics) {
+		t.Fatalf("P3-14: expected non-HTTPS launch_url to fail validation")
+	}
+	mBadLogo := samlBase()
+	mBadLogo["logo_url"] = tftypes.NewValue(tftypes.String, "data:image/svg+xml;base64,PHN2Zz4=")
+	if vr, _ := ps.ValidateResourceConfig(ctx, &tfprotov6.ValidateResourceConfigRequest{
+		TypeName: "klock_saml_app", Config: dynamicVal(t, samlType, mBadLogo),
+	}); !hasErr(vr.Diagnostics) {
+		t.Fatalf("P3-14: expected SVG data URL in logo_url to fail validation")
+	}
+	mGoodLogo := samlBase()
+	mGoodLogo["logo_url"] = tftypes.NewValue(tftypes.String, "data:image/png;base64,iVBORw0KGgo=")
+	mGoodLogo["launch_url"] = tftypes.NewValue(tftypes.String, "https://sp.example.com/app")
+	if vr, _ := ps.ValidateResourceConfig(ctx, &tfprotov6.ValidateResourceConfigRequest{
+		TypeName: "klock_saml_app", Config: dynamicVal(t, samlType, mGoodLogo),
+	}); hasErr(vr.Diagnostics) {
+		t.Fatalf("P3-14: expected valid PNG data URL logo_url and HTTPS launch_url to pass, got %+v", vr.Diagnostics)
+	}
+
+	// Role permissions & API key scopes validation.
+	roleType := schemaResp.ResourceSchemas["klock_role"].Block.ValueType().(tftypes.Object)
+	roleBad := nullObj(roleType)
+	roleBad["name"] = tftypes.NewValue(tftypes.String, "ops")
+	roleBad["permissions"] = tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "bad perm")})
+	if vr, _ := ps.ValidateResourceConfig(ctx, &tfprotov6.ValidateResourceConfigRequest{
+		TypeName: "klock_role", Config: dynamicVal(t, roleType, roleBad),
+	}); !hasErr(vr.Diagnostics) {
+		t.Fatalf("P3-14: expected role permission with space to fail validation")
+	}
+	akType := schemaResp.ResourceSchemas["klock_api_key"].Block.ValueType().(tftypes.Object)
+	akEmpty := nullObj(akType)
+	akEmpty["name"] = tftypes.NewValue(tftypes.String, "ci")
+	akEmpty["scopes"] = tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, []tftypes.Value{})
+	if vr, _ := ps.ValidateResourceConfig(ctx, &tfprotov6.ValidateResourceConfigRequest{
+		TypeName: "klock_api_key", Config: dynamicVal(t, akType, akEmpty),
+	}); !hasErr(vr.Diagnostics) {
+		t.Fatalf("P3-14: expected empty api_key scopes to fail validation")
+	}
+
+	// 10. P3-16: klock_organization_member ImportState validates UUID format.
+	for _, badID := range []string{"org-1/usr-1", "11111111-1111-1111-1111-111111111111/not-uuid", "not-a-uuid"} {
+		imp, _ := ps.ImportResourceState(ctx, &tfprotov6.ImportResourceStateRequest{
+			TypeName: "klock_organization_member", ID: badID,
+		})
+		if !hasErr(imp.Diagnostics) {
+			t.Fatalf("P3-16: expected organization_member ImportState to reject non-UUID %q", badID)
+		}
+	}
+
+	// 11. P3-17: Clearing pre_token_webhook_url from non-empty to "" also sends empty preTokenWebhookSecret.
+	secType := schemaResp.ResourceSchemas["klock_security_policy"].Block.ValueType().(tftypes.Object)
+	secCfg := nullObj(secType)
+	secCfg["pre_token_webhook_url"] = tftypes.NewValue(tftypes.String, "https://hooks.example.com/pre-token")
+	secCfg["pre_token_webhook_secret"] = tftypes.NewValue(tftypes.String, "wh-secret-1")
+	secCfg["pre_token_webhook_secret_version"] = tftypes.NewValue(tftypes.Number, 1)
+	secNull := dynamicVal(t, secType, nil)
+	secP1, _ := ps.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+		TypeName: "klock_security_policy", PriorState: secNull,
+		ProposedNewState: dynamicVal(t, secType, secCfg), Config: dynamicVal(t, secType, secCfg),
+	})
+	secA1, _ := ps.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+		TypeName: "klock_security_policy", PriorState: secNull,
+		PlannedState: secP1.PlannedState, Config: dynamicVal(t, secType, secCfg),
+	})
+	checkDiags(t, secA1.Diagnostics)
+
+	secCfg["pre_token_webhook_url"] = tftypes.NewValue(tftypes.String, "")
+	secCfg["pre_token_webhook_secret"] = tftypes.NewValue(tftypes.String, nil)
+	secP2, _ := ps.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+		TypeName: "klock_security_policy", PriorState: secA1.NewState,
+		ProposedNewState: dynamicVal(t, secType, secCfg), Config: dynamicVal(t, secType, secCfg),
+	})
+	secA2, _ := ps.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+		TypeName: "klock_security_policy", PriorState: secA1.NewState,
+		PlannedState: secP2.PlannedState, Config: dynamicVal(t, secType, secCfg),
+	})
+	checkDiags(t, secA2.Diagnostics)
+	mu.Lock()
+	lastSecPut := secPutBodies[len(secPutBodies)-1]
+	if lastSecPut["preTokenWebhookUrl"] != "" || lastSecPut["preTokenWebhookSecret"] != "" {
+		t.Fatalf("P3-17: expected clearing pre_token_webhook_url to also send empty preTokenWebhookSecret, got %+v", lastSecPut)
+	}
+	mu.Unlock()
+
+	// 12. P3-22: klock_broker email_domains omitted (null) preserves server domains; explicit [] clears them.
+	brkCfg := nullObj(brkType)
+	brkCfg["slug"] = tftypes.NewValue(tftypes.String, "okta")
+	brkCfg["protocol"] = tftypes.NewValue(tftypes.String, "oidc")
+	brkCfg["client_id"] = tftypes.NewValue(tftypes.String, "cid")
+	brkCfg["client_secret"] = tftypes.NewValue(tftypes.String, "sec")
+	brkCfg["client_secret_version"] = tftypes.NewValue(tftypes.Number, 1)
+	brkCfg["email_domains"] = tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, []tftypes.Value{
+		tftypes.NewValue(tftypes.String, "acme.com"),
+	})
+	brkNull := dynamicVal(t, brkType, nil)
+	brkP1, _ := ps.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+		TypeName: "klock_broker", PriorState: brkNull,
+		ProposedNewState: dynamicVal(t, brkType, brkCfg), Config: dynamicVal(t, brkType, brkCfg),
+	})
+	brkA1, _ := ps.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+		TypeName: "klock_broker", PriorState: brkNull,
+		PlannedState: brkP1.PlannedState, Config: dynamicVal(t, brkType, brkCfg),
+	})
+	checkDiags(t, brkA1.Diagnostics)
+
+	// Omit email_domains (null) and toggle enabled -> PUT must omit emailDomains so server preserves ["acme.com"].
+	brkCfg["email_domains"] = tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, nil)
+	brkCfg["enabled"] = tftypes.NewValue(tftypes.Bool, false)
+	brkP2, _ := ps.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+		TypeName: "klock_broker", PriorState: brkA1.NewState,
+		ProposedNewState: dynamicVal(t, brkType, brkCfg), Config: dynamicVal(t, brkType, brkCfg),
+	})
+	if !hasWarn(brkP2.Diagnostics, "client_secret_version") {
+		t.Fatalf("P2-9: expected ModifyPlan warning when client_secret is set with unchanged client_secret_version, got %+v", brkP2.Diagnostics)
+	}
+	brkA2, _ := ps.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+		TypeName: "klock_broker", PriorState: brkA1.NewState,
+		PlannedState: brkP2.PlannedState, Config: dynamicVal(t, brkType, brkCfg),
+	})
+	checkDiags(t, brkA2.Diagnostics)
+	mu.Lock()
+	if _, sent := brokerPutBodies[len(brokerPutBodies)-1]["emailDomains"]; sent {
+		t.Fatalf("P3-22: expected omitted (null) email_domains not to send emailDomains in PUT, got %+v", brokerPutBodies[len(brokerPutBodies)-1])
+	}
+	mu.Unlock()
+
+	// Explicitly set email_domains = [] -> PUT must send empty emailDomains [] and clear server domains.
+	brkCfg["email_domains"] = tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, []tftypes.Value{})
+	brkP3, _ := ps.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+		TypeName: "klock_broker", PriorState: brkA2.NewState,
+		ProposedNewState: dynamicVal(t, brkType, brkCfg), Config: dynamicVal(t, brkType, brkCfg),
+	})
+	brkA3, _ := ps.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+		TypeName: "klock_broker", PriorState: brkA2.NewState,
+		PlannedState: brkP3.PlannedState, Config: dynamicVal(t, brkType, brkCfg),
+	})
+	checkDiags(t, brkA3.Diagnostics)
+	mu.Lock()
+	rawDoms, sent := brokerPutBodies[len(brokerPutBodies)-1]["emailDomains"]
+	if !sent {
+		t.Fatalf("P3-22: expected explicit [] email_domains to send emailDomains in PUT")
+	}
+	if domSlice, ok := rawDoms.([]any); !ok || len(domSlice) != 0 {
+		t.Fatalf("P3-22: expected empty [] emailDomains in PUT, got %#v", rawDoms)
+	}
+	mu.Unlock()
 }

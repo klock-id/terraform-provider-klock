@@ -171,10 +171,15 @@ func applyAdminUserDTO(m *userModel, out *client.AdminUser) {
 	m.EmailVerified = types.BoolValue(out.EmailVerified)
 	m.Status = types.StringValue(out.Status)
 	m.RoleIDs = setFromStringSlice(out.RoleIDs)
-	name, _ := out.PublicMetadata["name"].(string)
+	if name, ok := out.PublicMetadata["name"].(string); ok {
+		m.Name = types.StringValue(name)
+	} else if m.Name.IsNull() || m.Name.IsUnknown() {
+		m.Name = types.StringNull()
+	} else {
+		m.Name = types.StringValue("")
+	}
 	firstName, _ := out.PublicMetadata["firstName"].(string)
 	lastName, _ := out.PublicMetadata["lastName"].(string)
-	m.Name = types.StringValue(name)
 	m.FirstName = types.StringValue(firstName)
 	m.LastName = types.StringValue(lastName)
 }
@@ -249,28 +254,57 @@ func (r *UserResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	// Merge only the keys this resource manages so unrelated public metadata
-	// written by other tools is preserved.
-	current, err := r.client.GetUser(ctx, state.ID.ValueString())
-	if err != nil {
-		resp.Diagnostics.AddError("Error reading Klock user", err.Error())
+	nameChanged := !plan.Name.Equal(state.Name) && !plan.Name.IsUnknown()
+	firstNameChanged := !plan.FirstName.Equal(state.FirstName) && !plan.FirstName.IsUnknown()
+	lastNameChanged := !plan.LastName.Equal(state.LastName) && !plan.LastName.IsUnknown()
+	metaChanged := nameChanged || firstNameChanged || lastNameChanged
+	roleIDsChanged := !plan.RoleIDs.Equal(state.RoleIDs) && !plan.RoleIDs.IsNull() && !plan.RoleIDs.IsUnknown()
+
+	if !metaChanged && !roleIDsChanged {
+		// Nothing mutable changed server-side (for example, clearing one-time
+		// setup_url from Terraform state); refresh without sending an empty PATCH.
+		out, err := r.client.GetUser(ctx, state.ID.ValueString())
+		if err != nil {
+			resp.Diagnostics.AddError("Error reading Klock user", err.Error())
+			return
+		}
+		applyAdminUserDTO(&plan, out)
+		plan.SetupURL = types.StringNull()
+		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 		return
 	}
-	publicMeta := map[string]any{}
-	if current.PublicMetadata != nil {
-		for k, v := range current.PublicMetadata {
-			publicMeta[k] = v
+
+	var in client.UpdateUserInput
+	if metaChanged {
+		// Merge only the managed keys that changed between prior state and plan
+		// so unrelated or concurrently modified publicMetadata keys are preserved.
+		current, err := r.client.GetUser(ctx, state.ID.ValueString())
+		if err != nil {
+			resp.Diagnostics.AddError("Error reading Klock user", err.Error())
+			return
 		}
+		publicMeta := map[string]any{}
+		if current.PublicMetadata != nil {
+			for k, v := range current.PublicMetadata {
+				publicMeta[k] = v
+			}
+		}
+		if nameChanged {
+			if !plan.Name.IsNull() && !plan.Name.IsUnknown() {
+				publicMeta["name"] = plan.Name.ValueString()
+			} else if plan.Name.IsNull() {
+				delete(publicMeta, "name")
+			}
+		}
+		if firstNameChanged && !plan.FirstName.IsNull() && !plan.FirstName.IsUnknown() {
+			publicMeta["firstName"] = plan.FirstName.ValueString()
+		}
+		if lastNameChanged && !plan.LastName.IsNull() && !plan.LastName.IsUnknown() {
+			publicMeta["lastName"] = plan.LastName.ValueString()
+		}
+		in.PublicMetadata = &publicMeta
 	}
-	if !plan.Name.IsNull() && !plan.Name.IsUnknown() {
-		publicMeta["name"] = plan.Name.ValueString()
-	}
-	publicMeta["firstName"] = plan.FirstName.ValueString()
-	publicMeta["lastName"] = plan.LastName.ValueString()
-	in := client.UpdateUserInput{
-		PublicMetadata: &publicMeta,
-	}
-	if !plan.RoleIDs.IsNull() && !plan.RoleIDs.IsUnknown() {
+	if roleIDsChanged {
 		roleIDs := stringSliceFromSet(ctx, plan.RoleIDs, &resp.Diagnostics)
 		if resp.Diagnostics.HasError() {
 			return

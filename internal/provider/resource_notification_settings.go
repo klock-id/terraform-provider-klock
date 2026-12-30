@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -21,8 +22,10 @@ import (
 )
 
 var (
-	_ resource.Resource                = (*NotificationSettingsResource)(nil)
-	_ resource.ResourceWithImportState = (*NotificationSettingsResource)(nil)
+	_ resource.Resource                   = (*NotificationSettingsResource)(nil)
+	_ resource.ResourceWithValidateConfig = (*NotificationSettingsResource)(nil)
+	_ resource.ResourceWithModifyPlan     = (*NotificationSettingsResource)(nil)
+	_ resource.ResourceWithImportState    = (*NotificationSettingsResource)(nil)
 )
 
 const notificationSettingsSingletonID = "tenant-notification-settings"
@@ -213,6 +216,79 @@ func (r *NotificationSettingsResource) Configure(_ context.Context, req resource
 		return
 	}
 	r.client = c
+}
+
+func (r *NotificationSettingsResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var cfg notificationSettingsModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	warnWriteOnlySecretWithoutVersion(&resp.Diagnostics, path.Root("smtp_password"), "smtp_password", "smtp_password_version", cfg.SMTPPassword, cfg.SMTPPasswordVersion)
+	warnWriteOnlySecretWithoutVersion(&resp.Diagnostics, path.Root("sms_twilio_auth_token"), "sms_twilio_auth_token", "sms_twilio_auth_token_version", cfg.SMSTwilioAuthToken, cfg.SMSTwilioAuthTokenVersion)
+	warnWriteOnlySecretWithoutVersion(&resp.Diagnostics, path.Root("sms_webhook_secret"), "sms_webhook_secret", "sms_webhook_secret_version", cfg.SMSWebhookSecret, cfg.SMSWebhookSecretVersion)
+}
+
+func validateTwilioSIDChange(diags *diag.Diagnostics, plan, state, cfg notificationSettingsModel) {
+	if plan.SMSProvider.IsUnknown() || plan.SMSTwilioAccountSID.IsUnknown() || state.SMSTwilioAccountSID.IsUnknown() {
+		return
+	}
+	if plan.SMSProvider.ValueString() != "twilio" || plan.SMSTwilioAccountSID.ValueString() == "" {
+		return
+	}
+	sidChanged := !plan.SMSTwilioAccountSID.Equal(state.SMSTwilioAccountSID)
+	if !sidChanged {
+		return
+	}
+	tokenMissing := cfg.SMSTwilioAuthToken.IsNull() || (!cfg.SMSTwilioAuthToken.IsUnknown() && strings.TrimSpace(cfg.SMSTwilioAuthToken.ValueString()) == "")
+	if state.SMSTwilioAccountSID.ValueString() != "" {
+		versionUnchanged := !plan.SMSTwilioAuthTokenVersion.IsUnknown() && !state.SMSTwilioAuthTokenVersion.IsUnknown() &&
+			plan.SMSTwilioAuthTokenVersion.Equal(state.SMSTwilioAuthTokenVersion)
+		if tokenMissing || versionUnchanged {
+			diags.AddAttributeError(
+				path.Root("sms_twilio_auth_token"),
+				"New sms_twilio_auth_token required for sms_twilio_account_sid change",
+				"Changing sms_twilio_account_sid requires providing a new sms_twilio_auth_token and incrementing sms_twilio_auth_token_version so the previous Twilio account's auth token is not reused.",
+			)
+		}
+		return
+	}
+	if tokenMissing {
+		diags.AddAttributeError(
+			path.Root("sms_twilio_auth_token"),
+			"Missing sms_twilio_auth_token for Twilio SMS provider",
+			"Enabling Twilio SMS with sms_twilio_account_sid requires setting sms_twilio_auth_token.",
+		)
+	}
+}
+
+func (r *NotificationSettingsResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+	var plan, state, cfg notificationSettingsModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	validateTwilioSIDChange(&resp.Diagnostics, plan, state, cfg)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	smtpHostChanged := !plan.SMTPHost.IsUnknown() && !plan.SMTPHost.Equal(state.SMTPHost) && plan.SMTPHost.ValueString() != ""
+	checkWriteOnlySecretUpdate(&resp.Diagnostics, path.Root("smtp_password"), "smtp_password", "smtp_password_version", cfg.SMTPPassword, plan.SMTPPasswordVersion, state.SMTPPasswordVersion, smtpHostChanged)
+
+	twilioTargetChanged := !plan.SMSProvider.IsUnknown() && !plan.SMSTwilioAccountSID.IsUnknown() &&
+		(!plan.SMSProvider.Equal(state.SMSProvider) || !plan.SMSTwilioAccountSID.Equal(state.SMSTwilioAccountSID)) &&
+		plan.SMSProvider.ValueString() == "twilio"
+	checkWriteOnlySecretUpdate(&resp.Diagnostics, path.Root("sms_twilio_auth_token"), "sms_twilio_auth_token", "sms_twilio_auth_token_version", cfg.SMSTwilioAuthToken, plan.SMSTwilioAuthTokenVersion, state.SMSTwilioAuthTokenVersion, twilioTargetChanged)
+
+	smsWebhookChanged := !plan.SMSWebhookURL.IsUnknown() && !plan.SMSProvider.IsUnknown() &&
+		(!plan.SMSWebhookURL.Equal(state.SMSWebhookURL) || !plan.SMSProvider.Equal(state.SMSProvider)) &&
+		plan.SMSWebhookURL.ValueString() != ""
+	checkWriteOnlySecretUpdate(&resp.Diagnostics, path.Root("sms_webhook_secret"), "sms_webhook_secret", "sms_webhook_secret_version", cfg.SMSWebhookSecret, plan.SMSWebhookSecretVersion, state.SMSWebhookSecretVersion, smsWebhookChanged)
 }
 
 func buildNotificationSettingsInput(ctx context.Context, current *client.NotificationSettings, m notificationSettingsModel, diags *diag.Diagnostics) client.NotificationSettingsInput {
@@ -421,6 +497,7 @@ func (r *NotificationSettingsResource) Update(ctx context.Context, req resource.
 			"sms_webhook_secret_version changed, but sms_webhook_secret is not set in configuration. Set sms_webhook_secret to update the SMS webhook secret.",
 		)
 	}
+	validateTwilioSIDChange(&resp.Diagnostics, plan, state, cfg)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -470,6 +547,10 @@ func (r *NotificationSettingsResource) Delete(_ context.Context, _ resource.Dele
 	)
 }
 
-func (r *NotificationSettingsResource) ImportState(ctx context.Context, _ resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+func (r *NotificationSettingsResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if err := validateSingletonImportID(notificationSettingsSingletonID, req.ID); err != nil {
+		resp.Diagnostics.AddError("Invalid Import ID", err.Error())
+		return
+	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), notificationSettingsSingletonID)...)
 }

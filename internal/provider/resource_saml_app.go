@@ -155,11 +155,17 @@ func (r *SAMLAppResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				Optional: true,
 				Computed: true,
 				Default:  stringdefault.StaticString(""),
+				Validators: []validator.String{
+					validateOptionalLaunchURLString(),
+				},
 			},
 			"logo_url": schema.StringAttribute{
 				Optional: true,
 				Computed: true,
 				Default:  stringdefault.StaticString(""),
+				Validators: []validator.String{
+					validateOptionalLogoURLString(),
+				},
 			},
 			"description": schema.StringAttribute{
 				Optional: true,

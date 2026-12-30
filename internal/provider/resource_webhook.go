@@ -66,7 +66,7 @@ func (r *WebhookResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				ElementType: types.StringType,
 				Description: "Event names to subscribe to, or [\"*\"] for all events.",
 				Validators: []validator.List{
-					validateStringListNonEmpty("event type"),
+					validateWebhookEventTypesList(),
 				},
 			},
 			"status": schema.StringAttribute{
@@ -87,7 +87,7 @@ func (r *WebhookResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 			"signing_secret": schema.StringAttribute{
 				Computed:    true,
 				Sensitive:   true,
-				Description: "HMAC signing secret (klk_wh_*) returned on creation or rotation.",
+				Description: "HMAC signing secret (klk_wh_*) returned on creation or rotation. WARNING: This secret is stored in Terraform state until rotated or replaced; use an encrypted remote state backend with restricted access.",
 			},
 		},
 	}
@@ -199,14 +199,21 @@ func (r *WebhookResource) Update(ctx context.Context, req resource.UpdateRequest
 	if !plan.SecretVersion.Equal(state.SecretVersion) {
 		rotated, err := r.client.RotateWebhookSecret(ctx, state.ID.ValueString())
 		if err != nil {
-			// The update already succeeded; persist the refreshed state so the
-			// next plan does not repeat the update.
+			// The update already succeeded; re-read the webhook if possible and
+			// persist the refreshed state with the prior secret_version so the
+			// next apply retries rotation without repeating the config update.
+			if refreshed, getErr := r.client.GetWebhook(ctx, state.ID.ValueString()); getErr == nil {
+				out = refreshed
+			}
 			state.ID = types.StringValue(out.ID)
 			state.URL = types.StringValue(out.URL)
 			state.EventTypes = listFromStringSlice(out.EventTypes)
 			state.Status = types.StringValue(out.Status)
 			resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
-			resp.Diagnostics.AddError("Error rotating Klock webhook secret", err.Error())
+			resp.Diagnostics.AddError(
+				"Error rotating Klock webhook secret",
+				fmt.Sprintf("%s — the webhook configuration update succeeded, but the signing secret rotation request failed or timed out. If the rotation committed server-side, the previous signing_secret in state is now invalid and the new secret was lost in transit; keep secret_version incremented and re-apply to rotate again and capture a valid secret.", err.Error()),
+			)
 			return
 		}
 		secret = types.StringValue(rotated)

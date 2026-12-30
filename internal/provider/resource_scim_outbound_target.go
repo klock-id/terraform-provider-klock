@@ -3,6 +3,8 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net/url"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -22,8 +24,10 @@ import (
 )
 
 var (
-	_ resource.Resource                = (*SCIMOutboundTargetResource)(nil)
-	_ resource.ResourceWithImportState = (*SCIMOutboundTargetResource)(nil)
+	_ resource.Resource                   = (*SCIMOutboundTargetResource)(nil)
+	_ resource.ResourceWithValidateConfig = (*SCIMOutboundTargetResource)(nil)
+	_ resource.ResourceWithModifyPlan     = (*SCIMOutboundTargetResource)(nil)
+	_ resource.ResourceWithImportState    = (*SCIMOutboundTargetResource)(nil)
 )
 
 type SCIMOutboundTargetResource struct {
@@ -192,6 +196,86 @@ func (r *SCIMOutboundTargetResource) Configure(_ context.Context, req resource.C
 	r.client = c
 }
 
+func (r *SCIMOutboundTargetResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var cfg scimOutboundTargetModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	warnWriteOnlySecretWithoutVersion(&resp.Diagnostics, path.Root("secret"), "secret", "secret_version", cfg.Secret, cfg.SecretVersion)
+
+	if !cfg.AuthType.IsNull() && !cfg.AuthType.IsUnknown() && cfg.AuthType.ValueString() == "oauth2_client_credentials" {
+		if !cfg.OAuthTokenURL.IsUnknown() {
+			raw := strings.TrimSpace(cfg.OAuthTokenURL.ValueString())
+			u, err := url.Parse(raw)
+			if raw == "" || err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+				resp.Diagnostics.AddAttributeError(
+					path.Root("oauth_token_url"),
+					"Invalid oauth_token_url",
+					"oauth_token_url must be a valid HTTPS URL (without credentials, query strings, or fragments) when auth_type is oauth2_client_credentials.",
+				)
+			}
+		}
+		if !cfg.OAuthClientID.IsUnknown() && strings.TrimSpace(cfg.OAuthClientID.ValueString()) == "" {
+			resp.Diagnostics.AddAttributeError(
+				path.Root("oauth_client_id"),
+				"Missing oauth_client_id",
+				"oauth_client_id must be non-empty when auth_type is oauth2_client_credentials.",
+			)
+		}
+	}
+}
+
+func validateSCIMAuthTypeChange(diags *diag.Diagnostics, plan, state, cfg scimOutboundTargetModel) {
+	if plan.AuthType.IsUnknown() || state.AuthType.IsUnknown() {
+		return
+	}
+	if plan.AuthType.Equal(state.AuthType) {
+		return
+	}
+	secretMissing := cfg.Secret.IsNull() || (!cfg.Secret.IsUnknown() && strings.TrimSpace(cfg.Secret.ValueString()) == "")
+	if plan.AuthType.ValueString() == "oauth2_client_credentials" {
+		versionUnchanged := !plan.SecretVersion.IsUnknown() && !state.SecretVersion.IsUnknown() &&
+			plan.SecretVersion.Equal(state.SecretVersion)
+		if secretMissing || versionUnchanged {
+			diags.AddAttributeError(
+				path.Root("secret"),
+				"New secret required when switching auth_type to oauth2_client_credentials",
+				"Changing auth_type to oauth2_client_credentials requires setting a new OAuth2 client secret in secret and incrementing secret_version so the previous bearer token is not reused.",
+			)
+		}
+		return
+	}
+	if secretMissing {
+		diags.AddAttributeError(
+			path.Root("secret"),
+			"New secret required when changing auth_type",
+			"Changing auth_type requires providing a new secret for the selected authentication type.",
+		)
+	}
+}
+
+func (r *SCIMOutboundTargetResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+	var plan, state, cfg scimOutboundTargetModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	validateSCIMAuthTypeChange(&resp.Diagnostics, plan, state, cfg)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	endpointChanged := (!plan.BaseURL.IsUnknown() && !plan.BaseURL.Equal(state.BaseURL)) ||
+		(!plan.OAuthTokenURL.IsUnknown() && !plan.OAuthTokenURL.Equal(state.OAuthTokenURL)) ||
+		(!plan.AuthType.IsUnknown() && !plan.AuthType.Equal(state.AuthType))
+	checkWriteOnlySecretUpdate(&resp.Diagnostics, path.Root("secret"), "secret", "secret_version", cfg.Secret, plan.SecretVersion, state.SecretVersion, endpointChanged)
+}
+
 func buildOutboundSCIMInput(ctx context.Context, m scimOutboundTargetModel, diags *diag.Diagnostics) client.OutboundScimTargetInput {
 	return client.OutboundScimTargetInput{
 		Name:              m.Name.ValueString(),
@@ -296,6 +380,10 @@ func (r *SCIMOutboundTargetResource) Update(ctx context.Context, req resource.Up
 			"Missing secret for version change",
 			"secret_version changed, but secret is not set in configuration. Set secret to update the SCIM outbound target credential.",
 		)
+		return
+	}
+	validateSCIMAuthTypeChange(&resp.Diagnostics, plan, state, cfg)
+	if resp.Diagnostics.HasError() {
 		return
 	}
 	endpointChanged := !plan.BaseURL.Equal(state.BaseURL) ||

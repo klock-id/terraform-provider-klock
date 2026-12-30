@@ -46,7 +46,7 @@ func (r *DomainVerificationResource) Metadata(_ context.Context, req resource.Me
 
 func (r *DomainVerificationResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "Creates and checks a DNS TXT ownership proof for an enterprise SSO email domain.",
+		Description: "Creates and checks a DNS TXT ownership proof for an enterprise SSO email domain. Deleting this resource removes the domain from broker_slug routing when configured, but Klock does not expose a delete endpoint for DNS verification proofs so server-side proof and verified state remain.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed: true,
@@ -149,16 +149,10 @@ func (r *DomainVerificationResource) Read(ctx context.Context, req resource.Read
 	}
 	out, err := r.client.GetEmailDomain(ctx, domain)
 	if errors.Is(err, client.ErrUnsupported) {
-		if state.TxtName.IsNull() {
-			resp.Diagnostics.AddError(
-				"Domain verification import not supported by server",
-				"This Klock server does not expose a read-only GET /api/v1/admin/domain-verifications/{domain} endpoint, so existing domain verifications cannot be imported without mutating server state.",
-			)
-			return
-		}
-		// Legacy servers only expose the mutating POST endpoint; keep prior state
-		// rather than mutating server state during Read.
-		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+		resp.Diagnostics.AddError(
+			"Domain verification refresh not supported by server",
+			fmt.Sprintf("This Klock server does not expose a read-only GET /api/v1/admin/domain-verifications/%s endpoint (returned 405 Method Not Allowed), so domain verification state cannot be refreshed or imported without mutating server state. Upgrade Klock or run with -refresh=false.", domain),
+		)
 		return
 	}
 	if client.IsNotFound(err) {
@@ -191,6 +185,10 @@ func (r *DomainVerificationResource) Delete(ctx context.Context, req resource.De
 		return
 	}
 	if state.BrokerSlug.IsNull() || state.BrokerSlug.IsUnknown() || state.BrokerSlug.ValueString() == "" {
+		resp.Diagnostics.AddWarning(
+			"Klock retains domain verification records",
+			fmt.Sprintf("Klock does not expose an endpoint to delete DNS domain verification proofs. Removing klock_domain_verification for %q from Terraform state leaves the server-side DNS proof and verified state intact.", state.Domain.ValueString()),
+		)
 		return
 	}
 	if err := r.client.RemoveDomainFromBroker(ctx, state.BrokerSlug.ValueString(), state.Domain.ValueString()); err != nil {

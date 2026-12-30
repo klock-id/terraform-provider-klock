@@ -67,6 +67,9 @@ func (r *RoleResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 				Required:    true,
 				ElementType: types.StringType,
 				Description: "Set of distinct permission strings granted by this role.",
+				Validators: []validator.Set{
+					validateTokenStringsSet("permissions", true),
+				},
 			},
 		},
 	}

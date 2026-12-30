@@ -68,6 +68,9 @@ func (r *APIKeyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 					setplanmodifier.RequiresReplace(),
 				},
 				Description: "API key scopes (e.g. [\"klock.admin\"]).",
+				Validators: []validator.Set{
+					validateTokenStringsSet("scopes", false),
+				},
 			},
 			"expires_at": schema.StringAttribute{
 				Optional: true,
@@ -91,7 +94,7 @@ func (r *APIKeyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 				},
-				Description: "Plaintext API key returned once on creation.",
+				Description: "Plaintext API key returned once on creation. WARNING: This secret is stored in Terraform state for the lifetime of the resource; use an encrypted remote state backend with restricted access.",
 			},
 		},
 	}

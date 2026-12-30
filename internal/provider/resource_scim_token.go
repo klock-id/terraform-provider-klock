@@ -104,7 +104,7 @@ func (r *SCIMTokenResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 			"secret": schema.StringAttribute{
 				Computed:    true,
 				Sensitive:   true,
-				Description: "Plaintext SCIM bearer token returned upon creation or rotation.",
+				Description: "Plaintext SCIM bearer token returned upon creation or rotation. WARNING: This secret is stored in Terraform state until rotated or replaced; use an encrypted remote state backend with restricted access.",
 			},
 		},
 	}

@@ -130,13 +130,16 @@ func (r *OIDCClientResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				Required:    true,
 				ElementType: types.StringType,
 				Description: "Allowed exact OAuth2 redirect URIs (required non-empty when authorization_code is in grant_types).",
+				Validators: []validator.List{
+					validateRedirectURIList(),
+				},
 			},
 			"scopes": schema.ListAttribute{
 				Required:    true,
 				ElementType: types.StringType,
 				Description: "Allowed scopes for this client.",
 				Validators: []validator.List{
-					validateStringListNonEmpty("scope"),
+					validateTokenStringsList("scope", false),
 				},
 			},
 			"default_scopes": schema.ListAttribute{
@@ -298,11 +301,17 @@ func (r *OIDCClientResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				Optional: true,
 				Computed: true,
 				Default:  stringdefault.StaticString(""),
+				Validators: []validator.String{
+					validateOptionalJWKSURIString(),
+				},
 			},
 			"jwks_json": schema.StringAttribute{
 				Optional: true,
 				Computed: true,
 				Default:  stringdefault.StaticString(""),
+				Validators: []validator.String{
+					validateOptionalJWKSJSONString(),
+				},
 			},
 			"secret_version": schema.Int64Attribute{
 				Optional:    true,
@@ -313,7 +322,7 @@ func (r *OIDCClientResource) Schema(_ context.Context, _ resource.SchemaRequest,
 			"client_secret": schema.StringAttribute{
 				Computed:    true,
 				Sensitive:   true,
-				Description: "Plaintext client secret returned upon creation or rotation (empty for public or private_key_jwt clients).",
+				Description: "Plaintext client secret returned upon creation or rotation (empty for public or private_key_jwt clients). WARNING: This secret is stored in Terraform state until rotated or replaced; use an encrypted remote state backend with restricted access.",
 			},
 		},
 	}
@@ -336,6 +345,19 @@ func (r *OIDCClientResource) ValidateConfig(ctx context.Context, req resource.Va
 	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
 	if resp.Diagnostics.HasError() {
 		return
+	}
+	if !cfg.TokenEndpointAuthMethod.IsNull() && !cfg.TokenEndpointAuthMethod.IsUnknown() &&
+		cfg.TokenEndpointAuthMethod.ValueString() == "private_key_jwt" &&
+		!cfg.JWKSURI.IsUnknown() && !cfg.JWKSJSON.IsUnknown() {
+		jwksURI := strings.TrimSpace(cfg.JWKSURI.ValueString())
+		jwksJSON := strings.TrimSpace(cfg.JWKSJSON.ValueString())
+		if jwksURI == "" && jwksJSON == "" {
+			resp.Diagnostics.AddAttributeError(
+				path.Root("token_endpoint_auth_method"),
+				"Missing JWKS for private_key_jwt",
+				"token_endpoint_auth_method = \"private_key_jwt\" requires setting either jwks_uri or jwks_json.",
+			)
+		}
 	}
 	if cfg.GrantTypes.IsNull() || cfg.GrantTypes.IsUnknown() || cfg.RedirectURIs.IsNull() || cfg.RedirectURIs.IsUnknown() {
 		return
@@ -552,11 +574,18 @@ func (r *OIDCClientResource) Update(ctx context.Context, req resource.UpdateRequ
 	if !plan.SecretVersion.Equal(state.SecretVersion) {
 		rotated, err := r.client.RotateClientSecret(ctx, state.ID.ValueString())
 		if err != nil {
-			// The update already succeeded; persist the refreshed state so the
-			// next plan does not repeat the update.
+			// The update already succeeded; re-read the client if possible and
+			// persist the refreshed state with the prior secret_version so the
+			// next apply retries rotation without repeating the config update.
+			if refreshed, getErr := r.client.GetClient(ctx, state.ID.ValueString()); getErr == nil {
+				out = refreshed
+			}
 			applyAdminClientDTO(&state, out)
 			resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
-			resp.Diagnostics.AddError("Error rotating Klock OIDC client secret", err.Error())
+			resp.Diagnostics.AddError(
+				"Error rotating Klock OIDC client secret",
+				fmt.Sprintf("%s — the client configuration update succeeded, but the secret rotation request failed or timed out. If the rotation committed server-side, the previous client_secret in state is now invalid and the new secret was lost in transit; keep secret_version incremented and re-apply to rotate again and capture a valid secret.", err.Error()),
+			)
 			return
 		}
 		secret = types.StringValue(rotated)

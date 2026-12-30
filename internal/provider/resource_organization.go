@@ -40,7 +40,7 @@ func (r *OrganizationResource) Metadata(_ context.Context, req resource.Metadata
 
 func (r *OrganizationResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "Manages a B2B organization within the tenant.",
+		Description: "Manages a B2B organization within the tenant. Klock Core does not currently expose organization update (PATCH/PUT) or delete endpoints, so changing name or slug requires replacing the resource in Terraform.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed: true,
@@ -53,6 +53,7 @@ func (r *OrganizationResource) Schema(_ context.Context, _ resource.SchemaReques
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
 				},
+				Description: "Display name of the organization. Immutable in Klock Core (changing forces replacement).",
 				Validators: []validator.String{
 					validateNonEmptyString("name"),
 				},
@@ -62,7 +63,7 @@ func (r *OrganizationResource) Schema(_ context.Context, _ resource.SchemaReques
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
 				},
-				Description: "Lowercase organization slug (letters, numbers, single hyphens).",
+				Description: "Lowercase organization slug (letters, numbers, single hyphens). Immutable in Klock Core (changing forces replacement).",
 				Validators: []validator.String{
 					validateOrgSlugString(),
 				},

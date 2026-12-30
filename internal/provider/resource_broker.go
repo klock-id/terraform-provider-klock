@@ -22,8 +22,10 @@ import (
 )
 
 var (
-	_ resource.Resource                = (*BrokerResource)(nil)
-	_ resource.ResourceWithImportState = (*BrokerResource)(nil)
+	_ resource.Resource                   = (*BrokerResource)(nil)
+	_ resource.ResourceWithValidateConfig = (*BrokerResource)(nil)
+	_ resource.ResourceWithModifyPlan     = (*BrokerResource)(nil)
+	_ resource.ResourceWithImportState    = (*BrokerResource)(nil)
 )
 
 const nilUUID = "00000000-0000-0000-0000-000000000000"
@@ -156,6 +158,9 @@ func (r *BrokerResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				ElementType:   types.StringType,
 				PlanModifiers: []planmodifier.List{listplanmodifier.UseStateForUnknown()},
 				Description:   "OAuth2/OIDC scopes. Set to [] to clear.",
+				Validators: []validator.List{
+					validateTokenStringsList("scopes", true),
+				},
 			},
 			"idp_metadata_xml": schema.StringAttribute{
 				Optional:    true,
@@ -174,7 +179,10 @@ func (r *BrokerResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Computed:      true,
 				ElementType:   types.StringType,
 				PlanModifiers: []planmodifier.Set{setplanmodifier.UseStateForUnknown()},
-				Description:   "Verified email domains routed to this broker for Home Realm Discovery. Set to [] to clear.",
+				Description:   "Verified email domains routed to this broker for Home Realm Discovery. Omit (null) to leave server-side domain routing unmanaged (for example when managed by klock_domain_verification); set explicitly to [] to clear all routed domains.",
+				Validators: []validator.Set{
+					validateDomainSet(),
+				},
 			},
 			"enabled": schema.BoolAttribute{
 				Optional: true,
@@ -204,11 +212,43 @@ func (r *BrokerResource) Configure(_ context.Context, req resource.ConfigureRequ
 	r.client = c
 }
 
-func buildBrokerInput(ctx context.Context, plan brokerModel, prev *brokerModel, diags *diag.Diagnostics) client.Broker {
+func (r *BrokerResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var cfg brokerModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	warnWriteOnlySecretWithoutVersion(&resp.Diagnostics, path.Root("client_secret"), "client_secret", "client_secret_version", cfg.ClientSecret, cfg.ClientSecretVersion)
+	warnWriteOnlySecretWithoutVersion(&resp.Diagnostics, path.Root("idp_metadata_xml"), "idp_metadata_xml", "idp_metadata_xml_version", cfg.IDPMetadataXML, cfg.IDPMetadataXMLVersion)
+}
+
+func (r *BrokerResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+	var plan, state, cfg brokerModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	checkWriteOnlySecretUpdate(&resp.Diagnostics, path.Root("client_secret"), "client_secret", "client_secret_version", cfg.ClientSecret, plan.ClientSecretVersion, state.ClientSecretVersion, false)
+	checkWriteOnlySecretUpdate(&resp.Diagnostics, path.Root("idp_metadata_xml"), "idp_metadata_xml", "idp_metadata_xml_version", cfg.IDPMetadataXML, plan.IDPMetadataXMLVersion, state.IDPMetadataXMLVersion, false)
+}
+
+func buildBrokerInput(ctx context.Context, plan brokerModel, cfg brokerModel, prev *brokerModel, diags *diag.Diagnostics) client.Broker {
 	orgID := stringPtr(plan.OrganizationID)
 	if orgID == nil && prev != nil && !prev.OrganizationID.IsNull() {
 		clearID := nilUUID
 		orgID = &clearID
+	}
+	var emailDomains *[]string
+	if !cfg.EmailDomains.IsNull() {
+		// Explicitly configured (including [] to clear server-side routing).
+		// When omitted (null), leave nil so Klock preserves existing routing
+		// (e.g. domains managed by klock_domain_verification).
+		emailDomains = stringSlicePtrFromSet(ctx, plan.EmailDomains, diags)
 	}
 	return client.Broker{
 		Slug:             plan.Slug.ValueString(),
@@ -222,7 +262,7 @@ func buildBrokerInput(ctx context.Context, plan brokerModel, prev *brokerModel, 
 		UserInfoURL:      plan.UserInfoURL.ValueString(),
 		Scopes:           stringSlicePtrFromList(ctx, plan.Scopes, diags),
 		IDPMetadataXML:   stringPtr(plan.IDPMetadataXML),
-		EmailDomains:     stringSlicePtrFromSet(ctx, plan.EmailDomains, diags),
+		EmailDomains:     emailDomains,
 		Enabled:          boolPtr(plan.Enabled),
 		OrganizationID:   orgID,
 	}
@@ -281,7 +321,7 @@ func (r *BrokerResource) Create(ctx context.Context, req resource.CreateRequest,
 		resp.Diagnostics.AddError("Error checking existing Klock broker", err.Error())
 		return
 	}
-	in := buildBrokerInput(ctx, plan, nil, &resp.Diagnostics)
+	in := buildBrokerInput(ctx, plan, cfg, nil, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -360,7 +400,7 @@ func (r *BrokerResource) Update(ctx context.Context, req resource.UpdateRequest,
 	} else {
 		plan.IDPMetadataXML = types.StringNull()
 	}
-	in := buildBrokerInput(ctx, plan, &state, &resp.Diagnostics)
+	in := buildBrokerInput(ctx, plan, cfg, &state, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}

@@ -3,15 +3,50 @@ package provider
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/klock-id/terraform-provider-klock/internal/client"
 )
+
+func warnWriteOnlySecretWithoutVersion(diags *diag.Diagnostics, attrPath path.Path, secretName, versionName string, secretCfg types.String, versionCfg types.Int64) {
+	if !secretCfg.IsNull() && !secretCfg.IsUnknown() && versionCfg.IsNull() {
+		diags.AddAttributeWarning(
+			attrPath,
+			fmt.Sprintf("Write-only %s configured without %s", secretName, versionName),
+			fmt.Sprintf("%s is write-only and not stored in Terraform state. Set %s explicitly and increment it whenever %s changes so updates are applied.", secretName, versionName, secretName),
+		)
+	}
+}
+
+func checkWriteOnlySecretUpdate(diags *diag.Diagnostics, attrPath path.Path, secretName, versionName string, secretCfg types.String, planVersion, stateVersion types.Int64, forwardedByTargetChange bool) {
+	if planVersion.IsUnknown() || stateVersion.IsUnknown() {
+		return
+	}
+	if !planVersion.Equal(stateVersion) {
+		if secretCfg.IsNull() {
+			diags.AddAttributeError(
+				attrPath,
+				fmt.Sprintf("Missing %s for version change", secretName),
+				fmt.Sprintf("%s changed, but %s is not set in configuration. Set %s to update the credential.", versionName, secretName, secretName),
+			)
+		}
+		return
+	}
+	if !forwardedByTargetChange && !secretCfg.IsNull() && !secretCfg.IsUnknown() {
+		diags.AddAttributeWarning(
+			attrPath,
+			fmt.Sprintf("Write-only %s unchanged without %s bump", secretName, versionName),
+			fmt.Sprintf("%s is set in configuration, but %s is unchanged (%d). Because write-only attributes are not stored in state, changes to %s are ignored on update unless %s is incremented.", secretName, versionName, stateVersion.ValueInt64(), secretName, versionName),
+		)
+	}
+}
 
 func stepUpHint(err error) string {
 	var apiErr *client.APIError
