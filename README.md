@@ -57,6 +57,12 @@ provider_installation {
 - `klock_tenant_features` — Tenant feature flags (`multiTenancy`, `enterpriseSSO`, `accountLinking`, `mfa`, `m2m`, `attackProtection`).
 - `data.klock_saml_idp_metadata` — Tenant SAML IdP Entity ID, SSO URL, metadata URL, and X.509 certificate.
 
+## State & Lifecycle Notes
+
+- **Sensitive outputs:** One-time secrets returned at creation or rotation (`klock_oidc_client.client_secret`, `klock_webhook.secret`, `klock_api_key.key`, `klock_scim_token.token`) are stored in Terraform/OpenTofu state as `Sensitive` attributes. Always use an encrypted remote state backend (such as S3/GCS with KMS or Terraform Cloud) and restrict state access.
+- **Secret rotation:** Write-only secret inputs (`client_secret`, `signing_secret`, `auth_token`, `idp_metadata_xml`, etc.) are applied when their paired `*_version` attribute is incremented.
+- **Domain verification destroy:** Destroying `klock_domain_verification` unbinds the verified domain from its configured broker when `broker_slug` is set; DNS ownership records on the server are not deleted remotely and emit a warning diagnostic if removed from state.
+
 ## Example: Cloudflare Zero Trust OIDC
 
 See [examples/cloudflare-oidc/main.tf](examples/cloudflare-oidc/main.tf) for an end-to-end example provisioning a `klock_oidc_client` (`RS256`) and wiring its `client_id` and `client_secret` directly into `cloudflare_zero_trust_access_identity_provider`.
